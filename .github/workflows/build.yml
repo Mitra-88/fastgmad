@@ -85,9 +85,10 @@ jobs:
       - name: Smoke test
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           $usage = & target/release/fastgmad.exe 2>&1 | Out-String
-          if ($usage -notmatch 'FastGMAD') {
-            throw 'fastgmad usage output did not contain FastGMAD'
+          if ($LASTEXITCODE -ne 2 -or $usage -notmatch 'FastGMAD') {
+            throw "fastgmad usage check failed (exit $LASTEXITCODE)"
           }
 
       - name: Stage artifact
