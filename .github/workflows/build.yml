@@ -1,4 +1,4 @@
-name: FastGMAD nightly
+name: Fastgmad nightly
 
 on:
   push:
@@ -84,7 +84,7 @@ jobs:
 
       - name: Smoke test
         shell: cmd
-        run: target\release\fastgmad.exe 2>&1 | findstr /C:"FastGMAD"
+        run: target\release\fastgmad.exe 2>&1 | findstr /C:"Fastgmad"
 
       - name: Stage artifact
         shell: pwsh
@@ -139,7 +139,7 @@ jobs:
       - name: Smoke test
         run: |
           file target/release/fastgmad
-          ./target/release/fastgmad 2>&1 | grep -m1 "FastGMAD"
+          ./target/release/fastgmad 2>&1 | grep -m1 "Fastgmad"
 
       - name: Stage artifact
         run: |
@@ -191,7 +191,7 @@ jobs:
       - name: Smoke test
         run: |
           file target/release/fastgmad
-          ./target/release/fastgmad 2>&1 | grep -m1 "FastGMAD"
+          ./target/release/fastgmad 2>&1 | grep -m1 "Fastgmad"
 
       - name: Stage artifact
         run: |
@@ -277,7 +277,7 @@ jobs:
           fi
 
           cat > body.md <<EOF
-          # FastGMAD Nightly
+          # Fastgmad Nightly
 
           | Version | Build | Commit | Branch | Built |
           | --- | --- | --- | --- | --- |

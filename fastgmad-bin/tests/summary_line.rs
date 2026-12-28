@@ -100,5 +100,5 @@ fn no_arguments_exits_two_with_usage_on_stderr() {
 	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad")).stdin(Stdio::null()).output().unwrap();
 	assert_eq!(output.status.code(), Some(2));
 	assert!(output.stdout.is_empty());
-	assert!(String::from_utf8(output.stderr).unwrap().contains("FastGMAD"));
+	assert!(String::from_utf8(output.stderr).unwrap().contains("Fastgmad"));
 }

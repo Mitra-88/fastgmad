@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="assets/fastgmad.png" width="140" alt="FastGMAD logo">
+  <img src="assets/fastgmad.png" width="140" alt="Fastgmad logo">
 </p>
 
-# FastGMAD
+# Fastgmad
 
-[![FastGMAD nightly](https://github.com/Mitra-88/fastgmad/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/Mitra-88/fastgmad/actions/workflows/build.yml)
+[![Fastgmad nightly](https://github.com/Mitra-88/fastgmad/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/Mitra-88/fastgmad/actions/workflows/build.yml)
 [![Nightly release](https://img.shields.io/badge/release-nightly-blue)](https://github.com/Mitra-88/fastgmad/releases/tag/nightly)
 
 > Note: Unofficial fork of fastgmad, not endorsed by or affiliated with the WilliamVenner's fastgmad project.
 
-FastGMAD is a fast, extraction-only fork of [WilliamVenner/fastgmad](https://github.com/WilliamVenner/fastgmad) for Garry's Mod `.gma` addons.
+Fastgmad is a fast, extraction-only fork of [WilliamVenner/fastgmad](https://github.com/WilliamVenner/fastgmad) for Garry's Mod `.gma` addons.
 
 ## Differences from upstream
 
@@ -42,7 +42,7 @@ cargo build --release -p fastgmad-bin --bin fastgmad
 ## Usage
 <!--BEGINUSAGE><!-->
 ```
-FastGMAD ⚡
+Fastgmad ⚡
 
 Extracting GMAs
 ---------------
@@ -63,5 +63,5 @@ Options
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
 
 <p align="center">
-  <img src="assets/giphy.gif" width="360" alt="FastGMAD demo">
+  <img src="assets/giphy.gif" width="360" alt="Fastgmad demo">
 </p>

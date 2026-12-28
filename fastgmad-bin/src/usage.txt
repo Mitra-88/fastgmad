@@ -1,4 +1,4 @@
-FastGMAD ⚡
+Fastgmad ⚡
 
 Extracting GMAs
 ---------------
