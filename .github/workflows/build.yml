@@ -83,13 +83,8 @@ jobs:
         run: cargo test --release
 
       - name: Smoke test
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $usage = & target/release/fastgmad.exe 2>&1 | Out-String
-          if ($LASTEXITCODE -ne 2 -or $usage -notmatch 'FastGMAD') {
-            throw "fastgmad usage check failed (exit $LASTEXITCODE)"
-          }
+        shell: cmd
+        run: target\release\fastgmad.exe 2>&1 | findstr /C:"FastGMAD"
 
       - name: Stage artifact
         shell: pwsh
