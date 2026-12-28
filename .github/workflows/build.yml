@@ -2,14 +2,13 @@ name: FastGMAD nightly
 
 on:
   push:
-    branches: [updated-fastgmad]
+    branches: [main]
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,13 +17,13 @@ concurrency:
 jobs:
   changes:
     if: github.repository == 'Mitra-88/fastgmad'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       changed: ${{ steps.check.outputs.changed }}
     steps:
       - name: Checkout
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -53,10 +52,10 @@ jobs:
     if: github.repository == 'Mitra-88/fastgmad' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
     steps:
       - name: Checkout
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cargo cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Verify tools
         shell: pwsh
@@ -84,8 +83,12 @@ jobs:
         run: cargo test --release
 
       - name: Smoke test
-        shell: cmd
-        run: target\release\fastgmad.exe 2>&1 | findstr /C:"FastGMAD"
+        shell: pwsh
+        run: |
+          $usage = & target/release/fastgmad.exe 2>&1 | Out-String
+          if ($usage -notmatch 'FastGMAD') {
+            throw 'fastgmad usage output did not contain FastGMAD'
+          }
 
       - name: Stage artifact
         shell: pwsh
@@ -95,7 +98,7 @@ jobs:
           Copy-Item LICENSE-MIT, LICENSE-APACHE dist/
 
       - name: Upload (transport to release job)
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fastgmad-windows-x64-v3
           path: dist/
@@ -110,13 +113,13 @@ jobs:
     if: github.repository == 'Mitra-88/fastgmad' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
     steps:
       - name: Checkout
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install mold linker
-        uses: rui314/setup-mold@10ca16bf91dc22e05ebdc935cad9c75ea248f621
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf # staging (3.1.0)
 
       - name: Cargo cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Verify tools
         run: |
@@ -148,7 +151,7 @@ jobs:
           cp target/release/fastgmad LICENSE-MIT LICENSE-APACHE dist/
 
       - name: Upload (transport to release job)
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fastgmad-linux-x64-v3
           path: dist/
@@ -165,10 +168,10 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - name: Checkout
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cargo cache
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Verify tools
         run: |
@@ -200,7 +203,7 @@ jobs:
           cp target/release/fastgmad LICENSE-MIT LICENSE-APACHE dist/
 
       - name: Upload (transport to release job)
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fastgmad-macos-arm64
           path: dist/
@@ -218,20 +221,22 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - name: Checkout
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Download built binaries
-        uses: actions/download-artifact@484a0b528fb4d7bd804637ccb632e47a0e638317
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: pkgs
 
       - name: Verify tools
         run: |
-          for tool in git zip tar sha256sum sha512sum gh; do
+          for tool in cargo jq git zip tar sha256sum sha512sum gh; do
             command -v "$tool" >/dev/null || { echo "::error::missing tool on ubuntu-26.04: $tool"; exit 1; }
           done
+          cargo --version
+          jq --version
           gh --version | head -1
 
       - name: Package and hash
@@ -239,7 +244,7 @@ jobs:
           SHORT_SHA="${GITHUB_SHA::7}"
           DATE_STAMP="$(date -u '+%Y-%m-%d')"
           BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
-          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' fastgmad-lib/Cargo.toml | head -1)"
+          VERSION="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "fastgmad") | .version')"
 
           mkdir -p release-out
           (cd pkgs/fastgmad-windows-x64-v3 && zip -9 -q "../../release-out/FastGmad-Windows-x86-64-v3-${SHORT_SHA}-${DATE_STAMP}.zip" fastgmad.exe LICENSE-MIT LICENSE-APACHE)
@@ -257,37 +262,74 @@ jobs:
 
       - name: Build release notes
         run: |
-          PREV="$(git rev-parse -q --verify refs/tags/nightly || true)"
+          SERVER="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          PREV="$(git rev-parse -q --verify 'refs/tags/nightly^{commit}' || true)"
+          COMPARE=""
           if [ -n "$PREV" ]; then
-            CHANGES="$(git log --pretty=format:'* %s (%h)' "${PREV}..${GITHUB_SHA}" | head -20)"
+            TOTAL="$(git rev-list --count "${PREV}..${GITHUB_SHA}")"
+            CHANGES="$(git log --pretty=format:"- %s ([\`%h\`](${SERVER}/commit/%H))" "${PREV}..${GITHUB_SHA}" | head -20)"
+            if [ "$TOTAL" -gt 20 ]; then
+              COMPARE="[Compare all ${TOTAL} commits](${SERVER}/compare/${PREV}...${GITHUB_SHA})"
+            elif [ "$TOTAL" -gt 0 ]; then
+              COMPARE="[Compare \`${PREV:0:7}...${SHORT_SHA}\`](${SERVER}/compare/${PREV}...${GITHUB_SHA})"
+            fi
           else
-            CHANGES="$(git log -10 --pretty=format:'* %s (%h)')"
+            CHANGES="$(git log -10 --pretty=format:"- %s ([\`%h\`](${SERVER}/commit/%H))")"
           fi
           if [ -z "$CHANGES" ]; then
-            CHANGES="* No new commits since the previous nightly; rebuilt with current toolchains."
+            CHANGES="- No changes since the previous nightly."
           fi
 
           cat > body.md <<EOF
-          **Rolling Release**
-          * **Version:** \`${VERSION}\`
-          * **Build Number:** [#${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})
-          * **Branch:** [\`${GITHUB_REF_NAME}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_REF_NAME})
-          * **Commit:** [\`${SHORT_SHA}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})
-          * **Built on:** ${BUILD_DATE}
+          # FastGMAD Nightly
 
-          ## 📝 Recent Changes
+          | Version | Build | Commit | Branch | Built |
+          | --- | --- | --- | --- | --- |
+          | \`${VERSION}\` | [#${GITHUB_RUN_NUMBER}](${SERVER}/actions/runs/${GITHUB_RUN_ID}) | [\`${SHORT_SHA}\`](${SERVER}/commit/${GITHUB_SHA}) | [\`${GITHUB_REF_NAME}\`](${SERVER}/tree/${GITHUB_REF_NAME}) | ${BUILD_DATE} |
+
+          ## Changes
+
           ${CHANGES}
 
-          ## 🔐 File Hashes
+          ${COMPARE}
+
+          ## Downloads
+
+          | Platform | Archive |
+          | --- | --- |
           EOF
 
           for f in release-out/*; do
+            base="$(basename "$f")"
+            case "$base" in
+              FastGmad-Windows-*) platform="Windows x64 (v3)" ;;
+              FastGmad-Linux-*) platform="Linux x64 (v3)" ;;
+              FastGmad-macOS-*) platform="macOS arm64" ;;
+              *) platform="Other" ;;
+            esac
+            echo "| ${platform} | [\`${base}\`](${SERVER}/releases/download/nightly/${base}) |" >> body.md
+          done
+
+          cat >> body.md <<'EOF'
+
+          ## Checksums
+
+          <details>
+          <summary>SHA-256 and SHA-512 checksums</summary>
+
+          EOF
+
+          for f in release-out/*; do
+            base="$(basename "$f")"
             {
-              echo "* \`$(basename "$f")\`"
-              echo "  - SHA-256: \`$(sha256sum "$f" | cut -d' ' -f1)\`"
-              echo "  - SHA-512: \`$(sha512sum "$f" | cut -d' ' -f1)\`"
+              echo "**\`${base}\`**"
+              echo ""
+              echo "- SHA-256: \`$(sha256sum "$f" | cut -d' ' -f1)\`"
+              echo "- SHA-512: \`$(sha512sum "$f" | cut -d' ' -f1)\`"
+              echo ""
             } >> body.md
           done
+          echo "</details>" >> body.md
 
       - name: Delete previous nightly release
         run: gh release delete nightly --cleanup-tag --yes || true
@@ -299,13 +341,3 @@ jobs:
             --notes-file body.md \
             --target "${GITHUB_SHA}" \
             release-out/*
-
-      - name: Remove transport artifacts
-        run: |
-          IDS="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
-                  --paginate \
-                  --jq ".artifacts[] | select(.workflow_run.id == ${GITHUB_RUN_ID}) | .id")"
-          for id in $IDS; do
-            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/$id" \
-              || echo "WARN: could not delete artifact $id (expires on its own in 1 day)"
-          done
