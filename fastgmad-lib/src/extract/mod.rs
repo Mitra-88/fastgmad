@@ -104,6 +104,7 @@ fn read_u64_le(r: &mut impl BufRead) -> std::io::Result<u64> {
 }
 
 fn read_header(r: &mut impl BufRead) -> Result<(Vec<u8>, Vec<u8>), FastGmadError> {
+	profiling::scope!("read_header");
 	log::debug!("Reading metadata...");
 
 	let mut magic = [0u8; 4];
@@ -145,6 +146,7 @@ fn read_header(r: &mut impl BufRead) -> Result<(Vec<u8>, Vec<u8>), FastGmadError
 }
 
 fn write_addon_json(conf: &ExtractGmaConfig, title: &[u8], addon_json: &[u8]) -> Result<(), FastGmadError> {
+	profiling::scope!("write_addon_json");
 	log::debug!("Writing addon.json...");
 	let path = conf.out.join("addon.json");
 	let mut f = BufWriter::new(File::create(&path).map_err(|e| FastGmadError::io(e, "creating addon.json", Some(&path)))?);
@@ -174,6 +176,7 @@ struct StubAddonJson<'a> {
 }
 
 fn read_index(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<(Vec<GmaEntry>, u64), FastGmadError> {
+	profiling::scope!("read_index");
 	log::debug!("Reading file list...");
 
 	let mut entries = Vec::new();
@@ -266,6 +269,7 @@ fn is_windows_device_name(name: Option<&str>) -> bool {
 }
 
 fn create_output_dirs(entries: &[GmaEntry]) -> Result<(), FastGmadError> {
+	profiling::scope!("create_output_dirs");
 	let mut dirs: HashSet<&Path> = HashSet::new();
 	for entry in entries {
 		if let Some(parent) = entry.path.parent() {
@@ -286,8 +290,12 @@ struct GmaEntry {
 }
 
 pub fn extract_gma(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<ExtractSummary, FastGmadError> {
+	profiling::scope!("extract_gma");
 	let (title, addon_json) = read_header(r)?;
-	std::fs::create_dir_all(&conf.out).map_err(|e| FastGmadError::io(e, "creating output directory", Some(&conf.out)))?;
+	{
+		profiling::scope!("create_output_dir");
+		std::fs::create_dir_all(&conf.out).map_err(|e| FastGmadError::io(e, "creating output directory", Some(&conf.out)))?;
+	}
 	write_addon_json(conf, &title, &addon_json)?;
 	let (entries, bad_names) = read_index(conf, r)?;
 	create_output_dirs(&entries)?;
@@ -308,18 +316,25 @@ fn total_size(entries: &[GmaEntry]) -> u64 {
 }
 
 pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractSummary, FastGmadError> {
-	let file = File::open(path).map_err(|e| FastGmadError::io(e, "opening GMA file", Some(path)))?;
+	profiling::scope!("extract_gma_file");
+	let file = {
+		profiling::scope!("open_gma");
+		File::open(path).map_err(|e| FastGmadError::io(e, "opening GMA file", Some(path)))?
+	};
 	let mut r = BufReader::with_capacity(1 << 20, file);
 
 	let (title, addon_json) = read_header(&mut r)?;
-	std::fs::create_dir_all(&conf.out).map_err(|e| FastGmadError::io(e, "creating output directory", Some(&conf.out)))?;
+	{
+		profiling::scope!("create_output_dir");
+		std::fs::create_dir_all(&conf.out).map_err(|e| FastGmadError::io(e, "creating output directory", Some(&conf.out)))?;
+	}
 	write_addon_json(conf, &title, &addon_json)?;
 	let (mut entries, bad_names) = read_index(conf, &mut r)?;
-	let data_start = r
-		.stream_position()
-		.map_err(|e| FastGmadError::io(e, "locating GMA data block", Some(path)))?;
-	drop(r);
-
+	let data_start = {
+		profiling::scope!("locate_data");
+		r.stream_position()
+			.map_err(|e| FastGmadError::io(e, "locating GMA data block", Some(path)))?
+	};
 	for entry in &mut entries {
 		entry.offset = entry
 			.offset
@@ -328,13 +343,26 @@ pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractS
 	}
 	create_output_dirs(&entries)?;
 	let tally = CrcTally::default();
-	extract_entries_parallel(conf, path, &entries, &tally)?;
+	if conf.max_io_threads.get() == 1 || entries.len() <= 1 {
+		profiling::scope!("write_entries_single_thread");
+		let file = r.into_inner();
+		let failed_writes = AtomicUsize::new(0);
+		let mut scratch = Vec::new();
+		for entry in &entries {
+			write_entry_at(&file, entry, &mut scratch, &failed_writes, &tally)?;
+		}
+		finish_failed_writes(failed_writes.load(Ordering::Relaxed))?;
+	} else {
+		drop(r);
+		extract_entries_parallel(conf, path, &entries, &tally)?;
+	}
 
 	log::info!("Extracted {} entries ({})", entries.len(), human_bytes(total_size(&entries)));
 	summary(conf, entries.len(), bad_names, &tally)
 }
 
 fn write_entries_sequential(r: &mut impl BufRead, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
+	profiling::scope!("write_entries_sequential");
 	let mut failed_writes = 0usize;
 	let mut scratch = Vec::new();
 	for entry in entries {
@@ -352,8 +380,9 @@ fn write_entry_streaming(
 	failed_writes: &mut usize,
 	tally: &CrcTally,
 ) -> Result<(), FastGmadError> {
+	profiling::scope!("write_entry_streaming");
 	let mut file = match File::create(path) {
-		Ok(f) => BufWriter::with_capacity(size.min(COPY_CHUNK) as usize, f),
+		Ok(f) => f,
 		Err(e) => {
 			log::warn!("Failed to create \"{}\": {}", path.display(), e);
 			*failed_writes += 1;
@@ -365,14 +394,43 @@ fn write_entry_streaming(
 	let mut hasher = crc32fast::Hasher::new();
 	let mut remaining = size;
 	while remaining > 0 {
-		let chunk = remaining.min(COPY_CHUNK) as usize;
-		if scratch.len() < chunk {
-			scratch.resize(chunk, 0);
-		}
-		r.read_exact(&mut scratch[..chunk]).map_err(|e| entry_truncated(e, path))?;
-		hasher.update(&scratch[..chunk]);
+		let chunk_size = remaining.min(COPY_CHUNK) as usize;
+		let direct = {
+			let available = r.fill_buf().map_err(|e| entry_truncated(e, path))?;
+			available.len() >= chunk_size
+		};
+		let (chunk, write_res) = if direct {
+			let (chunk, write_res) = {
+				let available = r.fill_buf().map_err(|e| entry_truncated(e, path))?;
+				hasher.update(&available[..chunk_size]);
+				(chunk_size, file.write_all(&available[..chunk_size]))
+			};
+			r.consume(chunk);
+			(chunk, write_res)
+		} else {
+			if scratch.len() < chunk_size {
+				scratch.resize(chunk_size, 0);
+			}
+			let mut filled = 0usize;
+			while filled < chunk_size {
+				let n = {
+					let available = r.fill_buf().map_err(|e| entry_truncated(e, path))?;
+					if available.is_empty() {
+						return Err(entry_truncated(std::io::Error::from(std::io::ErrorKind::UnexpectedEof), path));
+					}
+					let n = available.len().min(chunk_size - filled);
+					scratch[filled..filled + n].copy_from_slice(&available[..n]);
+					n
+				};
+				r.consume(n);
+				filled += n;
+			}
+			let chunk = &scratch[..chunk_size];
+			hasher.update(chunk);
+			(chunk_size, file.write_all(chunk))
+		};
 		remaining -= chunk as u64;
-		if let Err(e) = file.write_all(&scratch[..chunk]) {
+		if let Err(e) = write_res {
 			log::warn!("Failed to write \"{}\": {}", path.display(), e);
 			*failed_writes += 1;
 			r.skip(remaining).map_err(|e| entry_truncated(e, path))?;
@@ -390,8 +448,9 @@ fn write_entry_streaming(
 }
 
 fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
+	profiling::scope!("write_entries_parallel");
 	struct State {
-		queue: VecDeque<(PathBuf, u32, Vec<u8>)>,
+		queue: VecDeque<(usize, Vec<u8>)>,
 		mem_used: usize,
 		failed_writes: usize,
 		producer_done: bool,
@@ -423,12 +482,15 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 
 	let mut inline_failed_writes = 0usize;
 	let mut scratch = Vec::new();
+	let queued_entries = entries.iter().filter(|entry| entry.size <= conf.max_io_memory_usage.get() as u64).count();
+	let worker_count = conf.max_io_threads.get().min(queued_entries);
 
 	std::thread::scope(|s| {
-		for _ in 0..conf.max_io_threads.get() {
+		for _ in 0..worker_count {
 			s.spawn(|| {
+				profiling::scope!("stdin_worker");
 				loop {
-					let (path, crc, buf) = {
+					let (index, buf) = {
 						let mut s = state.lock().unwrap();
 						loop {
 							if s.producer_done && s.queue.is_empty() {
@@ -440,10 +502,16 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 							s = queue_cv.wait(s).unwrap();
 						}
 					};
+					let entry = &entries[index];
+					let path = entry.path.as_path();
 
-					let res = std::fs::write(&path, &buf);
+					let res = {
+						profiling::scope!("stdin_write_entry");
+						std::fs::write(path, &buf)
+					};
 					if res.is_ok() {
-						verify_crc(&path, crc, crc32fast::hash(&buf), tally);
+						profiling::scope!("stdin_verify_crc");
+						verify_crc(path, entry.crc, crc32fast::hash(&buf), tally);
 					}
 					let mut s = state.lock().unwrap();
 					s.mem_used -= buf.len();
@@ -463,13 +531,14 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 			mem_cv: &mem_cv,
 		};
 
-		for entry in entries {
+		for (index, entry) in entries.iter().enumerate() {
 			if entry.size > conf.max_io_memory_usage.get() as u64 {
 				write_entry_streaming(r, &entry.path, entry.crc, entry.size, &mut scratch, &mut inline_failed_writes, tally)?;
 				continue;
 			}
 
 			{
+				profiling::scope!("queue_wait_memory");
 				let mut s = state.lock().unwrap();
 				while s.mem_used.saturating_add(entry.size as usize) > conf.max_io_memory_usage.get() {
 					s = mem_cv.wait(s).unwrap();
@@ -477,19 +546,26 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 				s.mem_used += entry.size as usize;
 			}
 
-			let mut buf = Vec::new();
-			(&mut *r)
-				.take(entry.size)
-				.read_to_end(&mut buf)
-				.map_err(|e| entry_truncated(e, &entry.path))?;
-			if buf.len() as u64 != entry.size {
-				return Err(gma_err(format!("GMA is truncated, entry \"{}\" is cut short", entry.path.display())));
-			}
+			let buf = {
+				profiling::scope!("stdin_read_entry");
+				let mut buf = Vec::with_capacity(entry.size as usize);
+				(&mut *r)
+					.take(entry.size)
+					.read_to_end(&mut buf)
+					.map_err(|e| entry_truncated(e, &entry.path))?;
+				if buf.len() as u64 != entry.size {
+					return Err(gma_err(format!("GMA is truncated, entry \"{}\" is cut short", entry.path.display())));
+				}
+				buf
+			};
 
-			let mut s = state.lock().unwrap();
-			s.queue.push_back((entry.path.clone(), entry.crc, buf));
-			drop(s);
-			queue_cv.notify_one();
+			{
+				profiling::scope!("stdin_enqueue");
+				let mut s = state.lock().unwrap();
+				s.queue.push_back((index, buf));
+				drop(s);
+				queue_cv.notify_one();
+			}
 		}
 
 		Ok::<_, FastGmadError>(())
@@ -501,14 +577,20 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 }
 
 fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
+	profiling::scope!("extract_entries_parallel");
+	let worker_count = conf.max_io_threads.get().min(entries.len());
+	if worker_count == 0 {
+		return Ok(());
+	}
 	let next_entry = AtomicUsize::new(0);
 	let failed_writes = AtomicUsize::new(0);
 	let stop = AtomicBool::new(false);
 	let read_error: Mutex<Option<FastGmadError>> = Mutex::new(None);
 
 	std::thread::scope(|s| {
-		for _ in 0..conf.max_io_threads.get() {
+		for _ in 0..worker_count {
 			s.spawn(|| {
+				profiling::scope!("file_worker");
 				let file = match File::open(gma_path) {
 					Ok(f) => f,
 					Err(e) => {
@@ -547,6 +629,7 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 }
 
 fn write_entry_at(file: &File, entry: &GmaEntry, scratch: &mut Vec<u8>, failed_writes: &AtomicUsize, tally: &CrcTally) -> Result<(), FastGmadError> {
+	profiling::scope!("write_entry_at");
 	let path = entry.path.as_path();
 	let mut out = match File::create(path) {
 		Ok(f) => f,

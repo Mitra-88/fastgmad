@@ -1,6 +1,7 @@
 use fastgmad::extract::{ExtractGmaConfig, extract_gma, extract_gma_file};
 use std::{
-	io::{Cursor, Read, Write},
+	io::{BufReader, Cursor, Read, Write},
+	num::NonZeroUsize,
 	path::{Path, PathBuf},
 };
 
@@ -325,7 +326,8 @@ fn randomized_roundtrip_of_60_gmas() {
 		total_gma_bytes += gma_path.metadata().unwrap().len();
 
 		let out = root.join(format!("out_{gma_index}"));
-		let conf = test_conf(&out, 4);
+		let threads = if gma_index % 3 == 0 { 1 } else { 4 };
+		let conf = test_conf(&out, threads);
 		if gma_index % 2 == 0 {
 			extract_gma_file(&conf, &gma_path).unwrap();
 		} else {
@@ -352,4 +354,268 @@ fn randomized_roundtrip_of_60_gmas() {
 
 	println!("randomized roundtrip: 60 GMAs, {total_gma_bytes} GMA bytes total");
 	let _ = std::fs::remove_dir_all(&root);
+}
+
+fn collect_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+	fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+		for entry in std::fs::read_dir(dir).unwrap() {
+			let path = entry.unwrap().path();
+			if path.is_dir() {
+				walk(root, &path, out);
+			} else {
+				let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+				out.push((rel, std::fs::read(&path).unwrap()));
+			}
+		}
+	}
+	let mut out = Vec::new();
+	walk(root, root, &mut out);
+	out.sort_by(|a, b| a.0.cmp(&b.0));
+	out
+}
+
+fn multi_chunk_gma() -> Vec<u8> {
+	let sizes = [0usize, 1, 3 * 1024, 1024 * 1024 - 1, 1024 * 1024, 1024 * 1024 + 1, 2 * 1024 * 1024 + 123];
+	let mut names: Vec<String> = (0..sizes.len())
+		.map(|i| match i {
+			1 => "../evil.bin".to_string(),
+			2 => "dup/name.bin".to_string(),
+			_ => format!("dir{}/entry_{i}.bin", i % 3),
+		})
+		.collect();
+	let mut datas: Vec<Vec<u8>> = sizes
+		.iter()
+		.enumerate()
+		.map(|(i, &size)| (0..size).map(|j| ((j as u64 * 31 + i as u64 * 7) % 251) as u8).collect())
+		.collect();
+	let mut crcs: Vec<u32> = datas.iter().map(|data| crc32fast::hash(data)).collect();
+	crcs[5] ^= 1;
+	names.push("dup/name.bin".to_string());
+	datas.push(b"duplicate".to_vec());
+	crcs.push(crc32fast::hash(b"duplicate"));
+	let entries: Vec<(&str, &[u8], u32)> = names
+		.iter()
+		.enumerate()
+		.map(|(i, name)| (name.as_str(), datas[i].as_slice(), crcs[i]))
+		.collect();
+	build_gma_with_crc(&entries)
+}
+
+#[test]
+fn engines_and_thread_counts_produce_identical_trees() {
+	let root = temp_out("engines-equal");
+	let _ = std::fs::remove_dir_all(&root);
+	std::fs::create_dir_all(&root).unwrap();
+	let gma = multi_chunk_gma();
+	let gma_path = write_gma("engines-equal", &gma);
+
+	let mut results = Vec::new();
+	for threads in [1, 4] {
+		let out = root.join(format!("file-{threads}"));
+		let summary = extract_gma_file(&test_conf(&out, threads), &gma_path).unwrap();
+		results.push((format!("file-{threads}"), summary.to_json(), collect_tree(&out)));
+
+		let out = root.join(format!("stream-{threads}"));
+		let summary = extract_gma(&test_conf(&out, threads), &mut Cursor::new(gma.clone())).unwrap();
+		results.push((format!("stream-{threads}"), summary.to_json(), collect_tree(&out)));
+	}
+
+	let (first_name, first_summary, first_tree) = &results[0];
+	assert_eq!(first_tree.len(), 9, "{first_name}: unexpected output file count");
+	for (name, summary, tree) in &results[1..] {
+		assert_eq!(summary, first_summary, "{name}: summary differs from {first_name}");
+		assert_eq!(tree.len(), first_tree.len(), "{name}: output file count differs");
+		for ((path_a, bytes_a), (path_b, bytes_b)) in first_tree.iter().zip(tree) {
+			assert_eq!(path_a, path_b, "{name}: output path differs");
+			assert_eq!(bytes_a, bytes_b, "{name}: content differs for {path_a}");
+		}
+	}
+	assert!(first_summary.contains("\"crc_checked\":7"), "unexpected summary: {first_summary}");
+	assert!(first_summary.contains("\"crc_mismatch\":1"), "unexpected summary: {first_summary}");
+	let _ = std::fs::remove_dir_all(&root);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
+fn file_single_thread_reports_write_failures_and_strict_crc() {
+	let out = temp_out("file-1t-fail");
+	std::fs::create_dir_all(out.join("blocker/file.bin")).unwrap();
+	let blocked_gma = build_gma_with_crc(&[("blocker/file.bin", b"BBBB", 0), ("after/ok.txt", b"hello", crc32fast::hash(b"hello"))]);
+	let blocked_path = write_gma("file-1t-blocked", &blocked_gma);
+
+	let err = extract_gma_file(&test_conf(&out, 1), &blocked_path).unwrap_err();
+	assert!(format!("{err}").contains("failed to write"), "unexpected error: {err}");
+	assert_eq!(std::fs::read(out.join("after/ok.txt")).unwrap(), b"hello");
+	let _ = std::fs::remove_dir_all(&out);
+	let _ = std::fs::remove_file(&blocked_path);
+
+	let good = crc32fast::hash(b"hello");
+	let gma = build_gma_with_crc(&[("a/ok.txt", b"hello", good), ("bad/crc.txt", b"hello", good ^ 1)]);
+	let gma_path = write_gma("file-1t-crc", &gma);
+
+	let out = temp_out("file-1t-crc");
+	let summary = extract_gma_file(&test_conf(&out, 1), &gma_path).unwrap();
+	assert_eq!((summary.entries, summary.crc_checked, summary.crc_mismatch), (2, 2, 1));
+	assert_eq!(std::fs::read(out.join("bad/crc.txt")).unwrap(), b"hello");
+	let _ = std::fs::remove_dir_all(&out);
+
+	let out = temp_out("file-1t-strict");
+	let conf = ExtractGmaConfig {
+		strict: true,
+		..test_conf(&out, 1)
+	};
+	let err = extract_gma_file(&conf, &gma_path).unwrap_err();
+	assert!(format!("{err}").contains("bad/crc.txt"), "unexpected error: {err}");
+	assert_eq!(std::fs::read(out.join("a/ok.txt")).unwrap(), b"hello");
+	assert_eq!(std::fs::read(out.join("bad/crc.txt")).unwrap(), b"hello");
+	let _ = std::fs::remove_dir_all(&out);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
+fn file_single_thread_rejects_truncated_multi_chunk_entry() {
+	let data = vec![0xABu8; 1024 * 1024 + 64];
+	let gma = build_gma_with_crc(&[
+		("a/ok.bin", b"ok", crc32fast::hash(b"ok")),
+		("big/cut.bin", &data, crc32fast::hash(&data)),
+	]);
+	let mut bytes = gma;
+	bytes.truncate(bytes.len() - 32);
+	let gma_path = write_gma("file-1t-truncated", &bytes);
+	let out = temp_out("file-1t-truncated");
+
+	let err = extract_gma_file(&test_conf(&out, 1), &gma_path).unwrap_err();
+	let message = format!("{err}");
+	assert!(
+		message.contains("truncated") && message.contains("cut.bin"),
+		"unexpected error: {message}"
+	);
+	assert_eq!(std::fs::read(out.join("a/ok.bin")).unwrap(), b"ok");
+	let _ = std::fs::remove_dir_all(&out);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
+fn empty_archive_extracts_with_any_thread_count() {
+	let gma = build_gma_from(&[]);
+	for threads in [1, 4] {
+		let out = temp_out(&format!("empty-file-{threads}"));
+		let gma_path = write_gma(&format!("empty-{threads}"), &gma);
+		let summary = extract_gma_file(&test_conf(&out, threads), &gma_path).unwrap();
+		assert_eq!(
+			summary.to_json(),
+			"{\"v\":1,\"entries\":0,\"bad_names\":0,\"crc_checked\":0,\"crc_mismatch\":0}",
+			"file threads {threads}"
+		);
+		assert!(std::fs::read_to_string(out.join("addon.json")).unwrap().contains("Test Addon"));
+		let _ = std::fs::remove_dir_all(&out);
+		let _ = std::fs::remove_file(&gma_path);
+
+		let out = temp_out(&format!("empty-stream-{threads}"));
+		let summary = extract_gma(&test_conf(&out, threads), &mut Cursor::new(gma.clone())).unwrap();
+		assert_eq!(
+			summary.to_json(),
+			"{\"v\":1,\"entries\":0,\"bad_names\":0,\"crc_checked\":0,\"crc_mismatch\":0}",
+			"stream threads {threads}"
+		);
+		assert!(std::fs::read_to_string(out.join("addon.json")).unwrap().contains("Test Addon"));
+		let _ = std::fs::remove_dir_all(&out);
+	}
+}
+
+#[test]
+fn single_entry_archive_matches_across_thread_counts() {
+	let data: Vec<u8> = (0..2 * 1024 * 1024 + 5).map(|i| (i % 251) as u8).collect();
+	let gma = build_gma_with_crc(&[("one/big.bin", &data, crc32fast::hash(&data))]);
+	let gma_path = write_gma("single-entry-many-threads", &gma);
+	let out1 = temp_out("single-entry-many-threads-1");
+	let out4 = temp_out("single-entry-many-threads-4");
+
+	let summary1 = extract_gma_file(&test_conf(&out1, 1), &gma_path).unwrap();
+	let summary4 = extract_gma_file(&test_conf(&out4, 4), &gma_path).unwrap();
+	assert_eq!(summary1.to_json(), summary4.to_json());
+	assert_eq!(collect_tree(&out1), collect_tree(&out4));
+	let _ = std::fs::remove_dir_all(&out1);
+	let _ = std::fs::remove_dir_all(&out4);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+struct ChunkedReader<'a> {
+	data: Cursor<&'a [u8]>,
+	max_chunk: usize,
+}
+
+impl Read for ChunkedReader<'_> {
+	fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+		let len = buf.len().min(self.max_chunk);
+		self.data.read(&mut buf[..len])
+	}
+}
+
+#[test]
+fn stream_engine_coalesces_partial_reads() {
+	let sizes = [1024 * 1024 + 17, 2 * 1024 * 1024 + 3, 7, 0];
+	let names = ["chunk/a.bin", "chunk/b.bin", "chunk/c.bin", "chunk/empty.bin"];
+	let datas: Vec<Vec<u8>> = sizes
+		.iter()
+		.enumerate()
+		.map(|(i, &size)| (0..size).map(|j| ((j + i * 13) % 251) as u8).collect())
+		.collect();
+	let crcs: Vec<u32> = datas.iter().map(|data| crc32fast::hash(data)).collect();
+	let entries: Vec<(&str, &[u8], u32)> = names.iter().enumerate().map(|(i, name)| (*name, datas[i].as_slice(), crcs[i])).collect();
+	let gma = build_gma_with_crc(&entries);
+	let root = temp_out("stream-partial");
+	let _ = std::fs::remove_dir_all(&root);
+	std::fs::create_dir_all(&root).unwrap();
+	let gma_path = write_gma("stream-partial", &gma);
+
+	let out_file = root.join("file");
+	extract_gma_file(&test_conf(&out_file, 1), &gma_path).unwrap();
+
+	let out_stream = root.join("stream");
+	let mut reader = BufReader::with_capacity(
+		1 << 20,
+		ChunkedReader {
+			data: Cursor::new(gma.as_slice()),
+			max_chunk: 4093,
+		},
+	);
+	let summary = extract_gma(&test_conf(&out_stream, 1), &mut reader).unwrap();
+	assert_eq!((summary.entries, summary.crc_checked, summary.crc_mismatch), (4, 3, 0));
+	assert_eq!(collect_tree(&out_file), collect_tree(&out_stream));
+	let _ = std::fs::remove_dir_all(&root);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
+fn stdin_parallel_respects_memory_cap_and_inline_streams() {
+	let small = vec![1u8; 8 * 1024];
+	let at_cap = vec![2u8; 16 * 1024];
+	let over_cap = vec![3u8; 16 * 1024 + 1];
+	let empty: [u8; 0] = [];
+	let gma = build_gma_with_crc(&[
+		("s/one.bin", &small, crc32fast::hash(&small)),
+		("s/over.bin", &over_cap, crc32fast::hash(&over_cap)),
+		("s/at.bin", &at_cap, crc32fast::hash(&at_cap)),
+		("s/zero.bin", &empty, 0),
+		("s/two.bin", &small, crc32fast::hash(&small)),
+	]);
+	let out = temp_out("stdin-cap");
+	let conf = ExtractGmaConfig {
+		max_io_memory_usage: NonZeroUsize::new(16 * 1024).unwrap(),
+		..test_conf(&out, 4)
+	};
+
+	let summary = extract_gma(&conf, &mut Cursor::new(gma)).unwrap();
+	assert_eq!((summary.entries, summary.crc_checked, summary.crc_mismatch), (5, 4, 0));
+	for (name, data) in [
+		("s/one.bin", &small[..]),
+		("s/over.bin", &over_cap[..]),
+		("s/at.bin", &at_cap[..]),
+		("s/zero.bin", &empty[..]),
+		("s/two.bin", &small[..]),
+	] {
+		assert_eq!(std::fs::read(out.join(name)).unwrap(), data, "{name}");
+	}
+	let _ = std::fs::remove_dir_all(&out);
 }

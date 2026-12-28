@@ -1,6 +1,0 @@
-{
-	"rust-analyzer.check.features": [
-		"binary"
-	],
-	"editor.formatOnSave": true
-}
