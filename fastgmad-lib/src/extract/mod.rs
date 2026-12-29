@@ -5,9 +5,9 @@ use crate::{
 };
 use std::{
 	borrow::Cow,
-	collections::{HashSet, VecDeque},
+	collections::{HashMap, HashSet, VecDeque},
 	fs::File,
-	io::{BufRead, BufReader, BufWriter, Read, Seek, Write},
+	io::{BufRead, BufReader, BufWriter, Seek, Write},
 	path::{Component, Path, PathBuf},
 	sync::{
 		Condvar, Mutex,
@@ -18,7 +18,7 @@ use std::{
 mod conf;
 pub use conf::ExtractGmaConfig;
 #[cfg(feature = "binary")]
-pub use conf::{ExtractGmadIn, PrintHelp};
+pub use conf::{ExtractGmadIn, PrintHelp, default_output_path};
 
 const COPY_CHUNK: u64 = 1 << 20;
 const SUMMARY_VERSION: u8 = 1;
@@ -27,7 +27,8 @@ const MAX_ENTRY_NAME: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_IO_THREADS: usize = 64;
 const QUEUE_ENTRY_OVERHEAD: usize = 128;
-const STDIN_PREALLOC_LIMIT: u64 = 1 << 20;
+const BADNAMES_DIR: &str = "badnames";
+const RESERVED_TOP_LEVEL_NAMES: [&str; 2] = [BADNAMES_DIR, "addon.json"];
 
 #[derive(Debug, serde::Serialize)]
 pub struct ExtractSummary {
@@ -247,27 +248,46 @@ fn normalize_entry_path(raw: &[u8]) -> Result<PathBuf, &'static str> {
 	Ok(normalized)
 }
 
-fn path_key(path: &Path) -> String {
-	let text = path.to_string_lossy().replace('\\', "/");
-	if cfg!(any(windows, target_os = "macos")) {
-		text.to_lowercase()
-	} else {
-		text
-	}
+#[cfg(any(windows, test))]
+fn windows_path_key(text: &str) -> String {
+	text.replace('\\', "/").to_lowercase()
 }
 
-fn is_reserved_badname_path(path: &Path) -> bool {
+#[cfg(any(target_os = "macos", test))]
+fn macos_path_key(text: &str) -> String {
+	use unicode_normalization::UnicodeNormalization;
+	text.nfd().collect::<String>().to_uppercase().to_lowercase().nfd().collect()
+}
+
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
+fn posix_path_key(text: &str) -> String {
+	text.to_string()
+}
+
+#[cfg(windows)]
+fn path_key(path: &Path) -> String {
+	windows_path_key(&path.to_string_lossy())
+}
+
+#[cfg(target_os = "macos")]
+fn path_key(path: &Path) -> String {
+	macos_path_key(&path.to_string_lossy())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn path_key(path: &Path) -> String {
+	posix_path_key(&path.to_string_lossy())
+}
+
+fn is_reserved_top_level_path(path: &Path) -> bool {
 	let Some(Component::Normal(first)) = path.components().next() else {
 		return false;
 	};
 	let Some(first) = first.to_str() else {
 		return false;
 	};
-	if cfg!(any(windows, target_os = "macos")) {
-		first.eq_ignore_ascii_case("badnames")
-	} else {
-		first == "badnames"
-	}
+	let key = path_key(Path::new(first));
+	RESERVED_TOP_LEVEL_NAMES.iter().any(|name| path_key(Path::new(name)) == key)
 }
 
 fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut HashSet<String>) -> PathBuf {
@@ -275,8 +295,8 @@ fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut HashSet<St
 		Ok(path) => path,
 		Err(reason) => return bad_path(out, bad_names, reason, raw),
 	};
-	if is_reserved_badname_path(&normalized) {
-		return bad_path(out, bad_names, "uses the reserved badnames folder", raw);
+	if is_reserved_top_level_path(&normalized) {
+		return bad_path(out, bad_names, "uses a reserved output name", raw);
 	}
 	let key = path_key(&normalized);
 	if !seen.insert(key) {
@@ -286,9 +306,9 @@ fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut HashSet<St
 }
 
 fn bad_path(out: &Path, bad_names: &mut u64, reason: &str, raw: &[u8]) -> PathBuf {
-	let path = out.join("badnames").join(format!("{bad_names}.unk"));
+	let path = out.join(BADNAMES_DIR).join(format!("{bad_names}.unk"));
 	log::warn!(
-		"Entry name '{}' {reason}, writing to badnames/{bad_names}.unk",
+		"Entry name '{}' {reason}, writing to {BADNAMES_DIR}/{bad_names}.unk",
 		String::from_utf8_lossy(raw)
 	);
 	*bad_names += 1;
@@ -306,10 +326,12 @@ fn validate_windows_component(component: &str) -> Result<(), &'static str> {
 	{
 		return Err("contains a reserved Windows character");
 	}
-	let stem = component.split('.').next().unwrap_or(component).to_uppercase();
+	let stem = component.split('.').next().unwrap_or(component).trim_end_matches(' ').to_uppercase();
 	let reserved = matches!(
 		stem.as_str(),
 		"CON"
+			| "CONIN$"
+			| "CONOUT$"
 			| "PRN"
 			| "AUX"
 			| "NUL"
@@ -344,16 +366,43 @@ fn validate_windows_component(component: &str) -> Result<(), &'static str> {
 	Ok(())
 }
 
-fn create_output_dirs(entries: &[GmaEntry]) -> Result<(), FastGmadError> {
+fn create_output_dirs(entries: &mut [GmaEntry], out: &Path, bad_names: &mut u64) -> Result<(), FastGmadError> {
 	profiling::scope!("create_output_dirs");
-	let mut dirs: HashSet<&Path> = HashSet::new();
+	let mut dir_results: HashMap<PathBuf, bool> = HashMap::new();
+	let mut badnames_needed = false;
 	for entry in entries {
-		if let Some(parent) = entry.path.parent() {
-			dirs.insert(parent);
+		let Some(parent) = entry.path.parent() else {
+			continue;
+		};
+		let parent = parent.to_path_buf();
+		let created = match dir_results.get(&parent) {
+			Some(&created) => created,
+			None => {
+				let created = match std::fs::create_dir_all(&parent) {
+					Ok(()) => true,
+					Err(e) => {
+						log::warn!("Failed to create directory \"{}\": {}", parent.display(), e);
+						false
+					}
+				};
+				dir_results.insert(parent, created);
+				created
+			}
+		};
+		if !created {
+			let path = out.join(BADNAMES_DIR).join(format!("{bad_names}.unk"));
+			log::warn!(
+				"Entry \"{}\" has a parent directory that cannot be created, writing to {BADNAMES_DIR}/{bad_names}.unk",
+				entry.path.display()
+			);
+			entry.path = path;
+			*bad_names += 1;
+			badnames_needed = true;
 		}
 	}
-	for dir in dirs {
-		std::fs::create_dir_all(dir).map_err(|e| FastGmadError::io(e, "creating directory", Some(dir)))?;
+	if badnames_needed {
+		let badnames = out.join(BADNAMES_DIR);
+		std::fs::create_dir_all(&badnames).map_err(|e| FastGmadError::io(e, "creating directory", Some(&badnames)))?;
 	}
 	Ok(())
 }
@@ -373,8 +422,8 @@ pub fn extract_gma(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<Extr
 		std::fs::create_dir_all(&conf.out).map_err(|e| FastGmadError::io(e, "creating output directory", Some(&conf.out)))?;
 	}
 	write_addon_json(conf, &title, &addon_json)?;
-	let (entries, bad_names) = read_index(conf, r)?;
-	create_output_dirs(&entries)?;
+	let (mut entries, mut bad_names) = read_index(conf, r)?;
+	create_output_dirs(&mut entries, &conf.out, &mut bad_names)?;
 
 	let tally = CrcTally::default();
 	if conf.max_io_threads.get() == 1 {
@@ -405,7 +454,7 @@ pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractS
 		std::fs::create_dir_all(&conf.out).map_err(|e| FastGmadError::io(e, "creating output directory", Some(&conf.out)))?;
 	}
 	write_addon_json(conf, &title, &addon_json)?;
-	let (mut entries, bad_names) = read_index(conf, &mut r)?;
+	let (mut entries, mut bad_names) = read_index(conf, &mut r)?;
 	let data_start = {
 		profiling::scope!("locate_data");
 		r.stream_position()
@@ -417,7 +466,7 @@ pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractS
 			.checked_add(data_start)
 			.ok_or_else(|| gma_err("GMA file index is too large"))?;
 	}
-	create_output_dirs(&entries)?;
+	create_output_dirs(&mut entries, &conf.out, &mut bad_names)?;
 	let tally = CrcTally::default();
 	if conf.max_io_threads.get() == 1 || entries.len() <= 1 {
 		profiling::scope!("write_entries_single_thread");
@@ -473,23 +522,29 @@ fn write_entry_streaming(
 	let mut remaining = size;
 	while remaining > 0 {
 		let chunk_size = remaining.min(COPY_CHUNK) as usize;
-		let direct = {
+		let mut filled: usize;
+		let mut direct = false;
+		let mut write_res = Ok(());
+		{
 			let available = r.fill_buf().map_err(|e| entry_truncated(e, path))?;
-			available.len() >= chunk_size
-		};
-		let (chunk, write_res) = if direct {
-			let (chunk, write_res) = {
-				let available = r.fill_buf().map_err(|e| entry_truncated(e, path))?;
-				hasher.update(&available[..chunk_size]);
-				(chunk_size, file.write_all(&available[..chunk_size]))
-			};
-			r.consume(chunk);
-			(chunk, write_res)
-		} else {
-			if scratch.len() < chunk_size {
-				scratch.resize(chunk_size, 0);
+			if available.is_empty() {
+				return Err(entry_truncated(std::io::Error::from(std::io::ErrorKind::UnexpectedEof), path));
 			}
-			let mut filled = 0usize;
+			if available.len() >= chunk_size {
+				hasher.update(&available[..chunk_size]);
+				write_res = file.write_all(&available[..chunk_size]);
+				filled = chunk_size;
+				direct = true;
+			} else {
+				if scratch.len() < chunk_size {
+					scratch.resize(chunk_size, 0);
+				}
+				filled = available.len();
+				scratch[..filled].copy_from_slice(available);
+			}
+			r.consume(filled);
+		}
+		if !direct {
 			while filled < chunk_size {
 				let n = {
 					let available = r.fill_buf().map_err(|e| entry_truncated(e, path))?;
@@ -505,9 +560,9 @@ fn write_entry_streaming(
 			}
 			let chunk = &scratch[..chunk_size];
 			hasher.update(chunk);
-			(chunk_size, file.write_all(chunk))
-		};
-		remaining -= chunk as u64;
+			write_res = file.write_all(chunk);
+		}
+		remaining -= chunk_size as u64;
 		if let Err(e) = write_res {
 			log::warn!("Failed to write \"{}\": {}", path.display(), e);
 			*failed_writes += 1;
@@ -527,6 +582,11 @@ fn write_entry_streaming(
 
 fn queue_cost(entry: &GmaEntry) -> Option<usize> {
 	usize::try_from(entry.size).ok()?.checked_add(QUEUE_ENTRY_OVERHEAD)
+}
+
+fn allocate_queued_buffer(size: u64) -> Vec<u8> {
+	let size = usize::try_from(size).expect("queued entry size fits in memory");
+	vec![0u8; size]
 }
 
 fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
@@ -603,6 +663,7 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 							profiling::scope!("stdin_verify_crc");
 							verify_crc(path, entry.crc, crc32fast::hash(&buf), tally, index);
 						}
+						drop(buf);
 						let mut s = state.lock().unwrap();
 						if let Some(cost) = queue_cost(entry) {
 							s.mem_used = s.mem_used.saturating_sub(cost);
@@ -635,14 +696,8 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 
 			let buf = {
 				profiling::scope!("stdin_read_entry");
-				let mut buf = Vec::with_capacity(entry.size.min(STDIN_PREALLOC_LIMIT) as usize);
-				(&mut *r)
-					.take(entry.size)
-					.read_to_end(&mut buf)
-					.map_err(|e| entry_truncated(e, &entry.path))?;
-				if buf.len() as u64 != entry.size {
-					return Err(gma_err(format!("GMA is truncated, entry \"{}\" is cut short", entry.path.display())));
-				}
+				let mut buf = allocate_queued_buffer(entry.size);
+				r.read_exact(&mut buf).map_err(|e| entry_truncated(e, &entry.path))?;
 				buf
 			};
 
@@ -674,7 +729,7 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 	let next_entry = AtomicUsize::new(0);
 	let failed_writes = AtomicUsize::new(0);
 	let stop = AtomicBool::new(false);
-	let read_error: Mutex<Option<FastGmadError>> = Mutex::new(None);
+	let read_error: Mutex<Option<(usize, FastGmadError)>> = Mutex::new(None);
 
 	let spawn_result = std::thread::scope(|s| -> Result<(), FastGmadError> {
 		for _ in 0..worker_count {
@@ -684,18 +739,19 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 					let file = match File::open(gma_path) {
 						Ok(f) => f,
 						Err(e) => {
-							read_error
-								.lock()
-								.unwrap()
-								.get_or_insert(FastGmadError::io(e, "opening GMA file", Some(gma_path)));
-							stop.store(true, Ordering::Relaxed);
+							let mut slot = read_error.lock().unwrap();
+							if slot.as_ref().is_none_or(|(existing, _)| 0 < *existing) {
+								*slot = Some((0, FastGmadError::io(e, "opening GMA file", Some(gma_path))));
+							}
+							drop(slot);
+							stop.store(true, Ordering::Release);
 							return;
 						}
 					};
 
 					let mut scratch: Vec<u8> = Vec::new();
 					loop {
-						if stop.load(Ordering::Relaxed) {
+						if stop.load(Ordering::Acquire) {
 							return;
 						}
 						let index = next_entry.fetch_add(1, Ordering::Relaxed);
@@ -703,14 +759,18 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 							return;
 						};
 						if let Err(e) = write_entry_at(&file, entry, &mut scratch, &failed_writes, tally, index) {
-							read_error.lock().unwrap().get_or_insert(e);
-							stop.store(true, Ordering::Relaxed);
+							let mut slot = read_error.lock().unwrap();
+							if slot.as_ref().is_none_or(|(existing, _)| index < *existing) {
+								*slot = Some((index, e));
+							}
+							drop(slot);
+							stop.store(true, Ordering::Release);
 							return;
 						}
 					}
 				})
 				.map_err(|e| {
-					stop.store(true, Ordering::Relaxed);
+					stop.store(true, Ordering::Release);
 					FastGmadError::io(e, "spawning worker thread", None)
 				})?;
 		}
@@ -718,7 +778,7 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 	});
 	spawn_result?;
 
-	if let Some(e) = read_error.into_inner().unwrap() {
+	if let Some((_, e)) = read_error.into_inner().unwrap() {
 		return Err(e);
 	}
 	finish_failed_writes(failed_writes.load(Ordering::Relaxed))
@@ -739,6 +799,17 @@ fn write_entry_at(
 		Err(e) => {
 			log::warn!("Failed to create \"{}\": {}", path.display(), e);
 			failed_writes.fetch_add(1, Ordering::Relaxed);
+			let mut remaining = entry.size;
+			let mut position = entry.offset;
+			while remaining > 0 {
+				let chunk = remaining.min(COPY_CHUNK) as usize;
+				if scratch.len() < chunk {
+					scratch.resize(chunk, 0);
+				}
+				read_exact_at(file, &mut scratch[..chunk], position).map_err(|e| entry_truncated(e, path))?;
+				position += chunk as u64;
+				remaining -= chunk as u64;
+			}
 			return Ok(());
 		}
 	};
@@ -839,4 +910,89 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut position: u64) -> std::io:
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn bad_names_path(out: &Path, index: u64) -> PathBuf {
+		out.join("badnames").join(format!("{index}.unk"))
+	}
+
+	#[test]
+	#[cfg(windows)]
+	fn windows_console_device_names_and_trimmed_stems_go_to_badnames() {
+		let out = Path::new("out");
+		let mut bad_names = 0;
+		let mut seen = HashSet::new();
+		for (index, raw) in [b"CONIN$".as_slice(), b"conout$.txt", b"NUL .txt", b"NUL  .txt"].into_iter().enumerate() {
+			assert_eq!(entry_path(out, raw, &mut bad_names, &mut seen), bad_names_path(out, index as u64));
+			assert_eq!(bad_names, index as u64 + 1);
+		}
+		assert_eq!(entry_path(out, b"lua/ok.lua", &mut bad_names, &mut seen), out.join("lua/ok.lua"));
+		assert_eq!(bad_names, 4);
+		assert!(validate_windows_component("CONIN$").is_err());
+		assert!(validate_windows_component("conout$.txt").is_err());
+		assert!(validate_windows_component("NUL .txt").is_err());
+		assert!(validate_windows_component("normal.txt").is_ok());
+	}
+
+	#[test]
+	fn reserved_top_level_output_names_go_to_badnames() {
+		let out = Path::new("out");
+		let mut bad_names = 0;
+		let mut seen = HashSet::new();
+		let reserved = [b"addon.json".as_slice(), b"addon.json/nested.txt", b"badnames", b"badnames/file.txt"];
+		for (index, raw) in reserved.into_iter().enumerate() {
+			assert_eq!(entry_path(out, raw, &mut bad_names, &mut seen), bad_names_path(out, index as u64));
+			assert_eq!(bad_names, index as u64 + 1);
+		}
+		assert_eq!(entry_path(out, b"addons.json", &mut bad_names, &mut seen), out.join("addons.json"));
+		assert_eq!(entry_path(out, b"addon.json.bak", &mut bad_names, &mut seen), out.join("addon.json.bak"));
+		assert_eq!(bad_names, 4);
+	}
+
+	#[test]
+	#[cfg(any(windows, target_os = "macos"))]
+	fn reserved_top_level_output_names_ignore_case() {
+		let out = Path::new("out");
+		let mut bad_names = 0;
+		let mut seen = HashSet::new();
+		let reserved = [b"ADDON.JSON".as_slice(), b"Addon.Json/nested.txt", b"BADNAMES", b"BadNames/file.txt"];
+		for (index, raw) in reserved.into_iter().enumerate() {
+			assert_eq!(entry_path(out, raw, &mut bad_names, &mut seen), bad_names_path(out, index as u64));
+			assert_eq!(bad_names, index as u64 + 1);
+		}
+	}
+
+	#[test]
+	fn macos_path_key_folds_unicode_aliases() {
+		assert_eq!(macos_path_key("café.txt"), macos_path_key("cafe\u{301}.txt"));
+		assert_eq!(macos_path_key("CAFÉ.TXT"), macos_path_key("café.txt"));
+		assert_eq!(macos_path_key("badnameſ"), macos_path_key("badnames"));
+		assert_eq!(macos_path_key("ς.txt"), macos_path_key("σ.txt"));
+		assert_ne!(macos_path_key("x².txt"), macos_path_key("x2.txt"));
+	}
+
+	#[test]
+	fn windows_path_key_keeps_ntfs_distinct_letters() {
+		assert_ne!(windows_path_key("ς.txt"), windows_path_key("σ.txt"));
+		assert_ne!(windows_path_key("ſ.txt"), windows_path_key("s.txt"));
+		assert_eq!(windows_path_key("a\\b.txt"), windows_path_key("a/b.txt"));
+	}
+
+	#[test]
+	fn posix_path_key_keeps_backslashes_literal() {
+		assert_ne!(posix_path_key("a\\b.txt"), posix_path_key("a/b.txt"));
+	}
+
+	#[test]
+	fn queued_buffer_capacity_matches_declared_size() {
+		for size in [0u64, 1, 1024 * 1024 + 17, 16 * 1024 * 1024] {
+			let buf = allocate_queued_buffer(size);
+			assert_eq!(buf.len(), size as usize);
+			assert_eq!(buf.capacity(), size as usize);
+		}
+	}
 }

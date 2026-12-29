@@ -18,7 +18,7 @@ Fastgmad is a fast, extraction-only fork of [WilliamVenner/fastgmad](https://git
 | Commands | Extraction only. `create`, `publish`, `update`, `-warninvalid`, and `-noprogress` are not included. |
 | CRC32 | Verifies each entry's stored CRC32 while extracting. `--strict` makes a mismatch fail the run. |
 | Piped output | A successful extraction writes one JSON summary line to stdout. |
-| Diagnostics | `--help` prints compact usage; `--version` prints the version, build profile, time, commit, and target. Colors respect `NO_COLOR`. |
+| Diagnostics | `-h`/`--help` (also after `extract`) prints compact usage; `-V`/`--version` (also after `extract`) prints the version, build profile, time, commit, and target. Colors respect `NO_COLOR`. |
 | Defaults | `-max-io-threads` defaults to `cores - 2` (capped at three quarters of available cores, clamped to `1..=32`); `-max-io-memory-usage` defaults to 256 MiB. |
 | Binaries | Nightly builds publish binaries for Windows x64, Linux x64, and macOS arm64. |
 

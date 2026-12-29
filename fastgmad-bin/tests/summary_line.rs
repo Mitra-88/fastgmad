@@ -5,7 +5,7 @@ use std::{
 
 const HELLO_CRC: u32 = 0x3610_a686;
 
-fn gma(entry_crc: u32) -> Vec<u8> {
+fn gma_entry(name: &str, data: &[u8], entry_crc: u32) -> Vec<u8> {
 	let mut b = b"GMAD".to_vec();
 	b.push(3);
 	b.extend_from_slice(&[0u8; 16]);
@@ -13,12 +13,17 @@ fn gma(entry_crc: u32) -> Vec<u8> {
 	b.extend_from_slice(b"Test\0{}\0author\0");
 	b.extend_from_slice(&0u32.to_le_bytes());
 	b.extend_from_slice(&1u32.to_le_bytes());
-	b.extend_from_slice(b"lua/a.lua\0");
-	b.extend_from_slice(&5u64.to_le_bytes());
+	b.extend_from_slice(name.as_bytes());
+	b.push(0);
+	b.extend_from_slice(&(data.len() as u64).to_le_bytes());
 	b.extend_from_slice(&entry_crc.to_le_bytes());
 	b.extend_from_slice(&0u32.to_le_bytes());
-	b.extend_from_slice(b"hello");
+	b.extend_from_slice(data);
 	b
+}
+
+fn gma(entry_crc: u32) -> Vec<u8> {
+	gma_entry("lua/a.lua", b"hello", entry_crc)
 }
 
 struct Run {
@@ -139,6 +144,58 @@ fn version_reports_build_details() {
 }
 
 #[test]
+fn extract_help_flags_exit_zero_with_usage_on_stdout() {
+	for flag in ["-h", "--help"] {
+		let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+			.args(["extract", flag])
+			.stdin(Stdio::null())
+			.output()
+			.unwrap();
+		assert_eq!(output.status.code(), Some(0), "flag {flag}");
+		assert!(output.stderr.is_empty(), "flag {flag}");
+		let stdout = String::from_utf8(output.stdout).unwrap();
+		assert!(stdout.starts_with("Fastgmad "), "flag {flag}: {stdout}");
+		assert!(stdout.contains("Usage:"), "flag {flag}: {stdout}");
+		assert!(stdout.contains("Options:"), "flag {flag}: {stdout}");
+	}
+}
+
+#[test]
+fn extract_version_flags_exit_zero_with_build_details() {
+	for flag in ["-V", "--version"] {
+		let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+			.args(["extract", flag])
+			.stdin(Stdio::null())
+			.output()
+			.unwrap();
+		assert_eq!(output.status.code(), Some(0), "flag {flag}");
+		assert!(output.stderr.is_empty(), "flag {flag}");
+		let stdout = String::from_utf8(output.stdout).unwrap();
+		assert!(stdout.starts_with("Fastgmad "), "flag {flag}: {stdout}");
+		for label in ["Profile", "Built", "Commit", "Target"] {
+			assert!(stdout.contains(label), "flag {flag}: missing {label} in: {stdout}");
+		}
+	}
+}
+
+#[test]
+fn newline_in_bad_entry_name_cannot_forge_log_lines() {
+	let run = run_case("newline-name", &gma_entry("../bad\nEforged", b"x", 0), &[]);
+	assert_eq!(run.code, 0);
+	assert!(run.stdout.contains("\"bad_names\":1"), "unexpected stdout: {}", run.stdout);
+	assert_eq!(std::fs::read(run.dir.join("out/badnames/0.unk")).unwrap(), b"x");
+	assert!(!run.stderr.contains("\nEforged"), "unprefixed forged line in stderr: {:?}", run.stderr);
+	for line in run.stderr.lines().filter(|line| !line.is_empty()) {
+		assert!(
+			line.starts_with('E') || line.starts_with('W') || line.starts_with("[+"),
+			"unprefixed log line: {line:?}"
+		);
+		assert!(!line.starts_with("Eforged"), "forged error line: {line:?}");
+	}
+	let _ = std::fs::remove_dir_all(&run.dir);
+}
+
+#[test]
 fn positional_extra_argument_exits_two() {
 	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-positional-extra", std::process::id()));
 	let _ = std::fs::remove_dir_all(&dir);
@@ -175,6 +232,32 @@ fn positional_output_file_conflict_exits_two() {
 	assert!(output.stdout.is_empty());
 	assert!(String::from_utf8(output.stderr).unwrap().contains("Default output path exists as a file"));
 	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_output_path_with_trailing_parent_component_exits_two() {
+	let root: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-dot-output", std::process::id()));
+	let _ = std::fs::remove_dir_all(&root);
+	std::fs::create_dir_all(root.join("dir")).unwrap();
+	for name in ["..gma", "...gma"] {
+		let input = root.join("dir").join(name);
+		std::fs::write(&input, gma(HELLO_CRC)).unwrap();
+		let input_arg = input.to_string_lossy().into_owned();
+		for args in [vec!["extract".to_string(), "-file".to_string(), input_arg.clone()], vec![input_arg]] {
+			let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+				.args(&args)
+				.stdin(Stdio::null())
+				.output()
+				.unwrap();
+			assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+			assert!(output.stdout.is_empty(), "args: {args:?}");
+			let stderr = String::from_utf8(output.stderr).unwrap();
+			assert!(stderr.contains("-out"), "stderr missing -out hint for {args:?}: {stderr}");
+		}
+	}
+	assert!(!root.join("addon.json").exists());
+	assert!(!root.join("dir").join("addon.json").exists());
+	let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

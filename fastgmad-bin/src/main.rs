@@ -1,5 +1,5 @@
 use fastgmad::error::FastGmadError;
-use fastgmad::extract::{ExtractGmaConfig, ExtractGmadIn, ExtractSummary};
+use fastgmad::extract::{ExtractGmaConfig, ExtractGmadIn, ExtractSummary, default_output_path};
 use owo_colors::OwoColorize;
 use std::{
 	ffi::OsStr,
@@ -24,7 +24,10 @@ fn main() {
 			log::info!("Finished");
 			let mut stdout = std::io::stdout();
 			let piped = !stdout.is_terminal();
-			print_summary(&summary, &mut stdout, piped);
+			if let Err(err) = print_summary(&summary, &mut stdout, piped) {
+				log::error!("Failed to write summary: {err}\n");
+				std::process::exit(1);
+			}
 			std::process::exit(0);
 		}
 		Err(FastGmadBinError::FastGmadError(err)) => {
@@ -188,12 +191,12 @@ fn commit_status() -> String {
 	}
 }
 
-fn print_summary(summary: &ExtractSummary, out: &mut impl Write, piped: bool) {
+fn print_summary(summary: &ExtractSummary, out: &mut impl Write, piped: bool) -> io::Result<()> {
 	if !piped {
-		return;
+		return Ok(());
 	}
-	let _ = writeln!(out, "{}", summary.to_json());
-	let _ = out.flush();
+	writeln!(out, "{}", summary.to_json())?;
+	out.flush()
 }
 
 fn init_logger() {
@@ -203,10 +206,22 @@ fn init_logger() {
 			metadata.level() <= log::Level::Info
 		}
 		fn log(&self, record: &log::Record) {
-			if record.level() == log::Level::Info {
-				eprintln!("[+{:?}] {}", self.0.elapsed(), record.args());
+			let prefix = if record.level() == log::Level::Info {
+				format!("[+{:?}] ", self.0.elapsed())
 			} else {
-				eprintln!("{}{}", record.level().as_str().chars().next().unwrap_or(' '), record.args());
+				record.level().as_str().chars().next().unwrap_or(' ').to_string()
+			};
+			let message = record.args().to_string();
+			let mut lines = message.split('\n');
+			if let Some(first) = lines.next() {
+				eprintln!("{prefix}{first}");
+			}
+			for line in lines {
+				if line.is_empty() {
+					eprintln!();
+				} else {
+					eprintln!("{prefix}{line}");
+				}
 			}
 		}
 		fn flush(&self) {
@@ -235,7 +250,7 @@ fn bin() -> Result<ExtractSummary, FastGmadBinError> {
 			let message = format!("Unexpected argument '{}'", extra.to_string_lossy());
 			return Err(FastGmadBinError::PrintHelp(Some(Box::leak(message.into_boxed_str()))));
 		}
-		let out = path.with_extension("");
+		let out = default_output_path(path).map_err(|h| FastGmadBinError::PrintHelp(h.0))?;
 		if out.exists() && !out.is_dir() {
 			return Err(FastGmadBinError::PrintHelp(Some(
 				"Default output path exists as a file. Please specify an output folder with -out",
@@ -244,7 +259,15 @@ fn bin() -> Result<ExtractSummary, FastGmadBinError> {
 		let conf = ExtractGmaConfig { out, ..Default::default() };
 		extract(conf, ExtractGmadIn::File(cmd.into()))
 	} else if cmd.to_str() == Some("extract") {
-		let (conf, input) = ExtractGmaConfig::from_args(args).map_err(|h| FastGmadBinError::PrintHelp(h.0))?;
+		let first = args.next();
+		if let Some(flag) = first.as_deref().and_then(OsStr::to_str) {
+			match flag {
+				"-h" | "--help" => return Err(FastGmadBinError::ShowHelp),
+				"-V" | "--version" => return Err(FastGmadBinError::ShowVersion),
+				_ => {}
+			}
+		}
+		let (conf, input) = ExtractGmaConfig::from_args(first.into_iter().chain(args)).map_err(|h| FastGmadBinError::PrintHelp(h.0))?;
 		extract(conf, input)
 	} else {
 		Err(FastGmadBinError::PrintHelp(Some("Unknown command")))
@@ -292,15 +315,43 @@ mod tests {
 	#[test]
 	fn status_line_is_printed_only_when_piped() {
 		let mut piped = Vec::new();
-		print_summary(&summary(), &mut piped, true);
+		print_summary(&summary(), &mut piped, true).unwrap();
 		assert_eq!(
 			String::from_utf8(piped).unwrap(),
 			"{\"v\":1,\"entries\":2,\"bad_names\":0,\"crc_checked\":1,\"crc_mismatch\":0}\n"
 		);
 
 		let mut terminal = Vec::new();
-		print_summary(&summary(), &mut terminal, false);
+		print_summary(&summary(), &mut terminal, false).unwrap();
 		assert!(terminal.is_empty());
+	}
+
+	struct FailingWriter {
+		fail_write: bool,
+	}
+
+	impl Write for FailingWriter {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			if self.fail_write {
+				Err(io::Error::other("write failed"))
+			} else {
+				Ok(buf.len())
+			}
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Err(io::Error::other("flush failed"))
+		}
+	}
+
+	#[test]
+	fn summary_write_and_flush_errors_are_returned() {
+		let mut write_failure = FailingWriter { fail_write: true };
+		assert!(print_summary(&summary(), &mut write_failure, true).is_err());
+		let mut flush_failure = FailingWriter { fail_write: false };
+		assert!(print_summary(&summary(), &mut flush_failure, true).is_err());
+		let mut terminal = FailingWriter { fail_write: true };
+		assert!(print_summary(&summary(), &mut terminal, false).is_ok());
 	}
 
 	#[test]

@@ -19,6 +19,18 @@ pub enum ExtractGmadIn {
 #[cfg(feature = "binary")]
 pub struct PrintHelp(pub Option<&'static str>);
 
+#[cfg(feature = "binary")]
+pub fn default_output_path(input: &std::path::Path) -> Result<PathBuf, PrintHelp> {
+	use std::path::Component;
+	let out = input.with_extension("");
+	if out.components().next_back() == Some(Component::ParentDir) {
+		return Err(PrintHelp(Some(
+			"Default output path is invalid. Please specify an output folder with -out",
+		)));
+	}
+	Ok(out)
+}
+
 const DEFAULT_MEMORY: NonZeroUsize = NonZeroUsize::new(1 << 28).expect("256 MiB is non-zero");
 
 #[cfg(feature = "binary")]
@@ -100,8 +112,7 @@ impl ExtractGmaConfig {
 
 		if config.out.as_os_str().is_empty() {
 			if let ExtractGmadIn::File(path) = &input {
-				let mut dir = path.to_owned();
-				dir.set_extension("");
+				let dir = default_output_path(path)?;
 				if dir.exists() && !dir.is_dir() {
 					return Err(PrintHelp(Some(
 						"Default output path exists as a file. Please specify an output folder with -out",

@@ -19,6 +19,7 @@ log = "0.4.35"
 thiserror = "2.0.27"
 crc32fast = "1.5.6"
 profiling = { version = "1.0.18", default-features = false }
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 criterion = "0.8.2"

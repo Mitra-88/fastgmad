@@ -125,6 +125,35 @@ fn windows_device_names_go_to_badnames() {
 }
 
 #[test]
+fn blocked_parent_redirects_entry_to_badnames() {
+	let out = temp_out("blocked-parent");
+	std::fs::create_dir_all(&out).unwrap();
+	std::fs::write(out.join("blocked"), b"existing file").unwrap();
+	let gma = build_gma_from(&[("blocked/file.txt", b"bad"), ("ok/good.txt", b"good")]);
+	let summary = extract_gma(&test_conf(&out, 2), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"bad");
+	assert_eq!(std::fs::read(out.join("ok/good.txt")).unwrap(), b"good");
+	assert_eq!(std::fs::read(out.join("blocked")).unwrap(), b"existing file");
+	assert_eq!((summary.entries, summary.bad_names), (2, 1));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn overlong_parent_component_redirects_entry_to_badnames() {
+	let out = temp_out("overlong-parent");
+	let long_component = "a".repeat(300);
+	let long_entry = format!("{long_component}/file.txt");
+	let gma = build_gma_from(&[(long_entry.as_str(), b"bad"), ("ok/good.txt", b"good")]);
+	let gma_path = write_gma("overlong-parent", &gma);
+	let summary = extract_gma_file(&test_conf(&out, 1), &gma_path).unwrap();
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"bad");
+	assert_eq!(std::fs::read(out.join("ok/good.txt")).unwrap(), b"good");
+	assert_eq!((summary.entries, summary.bad_names), (2, 1));
+	let _ = std::fs::remove_dir_all(&out);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
 fn unwritable_entry_keeps_stream_aligned() {
 	let out = temp_out("blocked");
 	std::fs::create_dir_all(out.join("blocker/file.bin")).unwrap();
@@ -473,6 +502,40 @@ fn file_single_thread_reports_write_failures_and_strict_crc() {
 }
 
 #[test]
+fn file_parallel_reports_lowest_index_truncation() {
+	let big = vec![0xABu8; 16 * 1024 * 1024];
+	let mut bytes = build_gma_with_crc(&[("a_big.bin", &big, 0), ("b_tiny.bin", b"x", 0)]);
+	bytes.truncate(bytes.len() - 2);
+	let gma_path = write_gma("parallel-truncation-order-gma", &bytes);
+	let out = temp_out("parallel-truncation-order");
+
+	let err = extract_gma_file(&test_conf(&out, 4), &gma_path).unwrap_err();
+	let message = format!("{err}");
+	assert!(message.contains("a_big.bin"), "unexpected error: {message}");
+	assert!(!message.contains("b_tiny.bin"), "unexpected error: {message}");
+	let _ = std::fs::remove_dir_all(&out);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
+fn file_engine_reports_truncation_when_output_create_fails() {
+	let out = temp_out("file-truncated-blocked");
+	std::fs::create_dir_all(out.join("blocked/file.bin")).unwrap();
+	let mut gma = build_gma_with_crc(&[("blocked/file.bin", b"0123456789", 0), ("after/ok.txt", b"ok", 0)]);
+	gma.truncate(gma.len() - 4);
+	let gma_path = write_gma("file-truncated-blocked-gma", &gma);
+
+	let err = extract_gma_file(&test_conf(&out, 1), &gma_path).unwrap_err();
+	let message = format!("{err}");
+	assert!(
+		message.contains("truncated") && message.contains("file.bin"),
+		"unexpected error: {message}"
+	);
+	let _ = std::fs::remove_dir_all(&out);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
 fn file_single_thread_rejects_truncated_multi_chunk_entry() {
 	let data = vec![0xABu8; 1024 * 1024 + 64];
 	let gma = build_gma_with_crc(&[
@@ -605,6 +668,58 @@ fn reserved_badnames_folder_is_collision_free() {
 }
 
 #[test]
+#[cfg(unix)]
+fn posix_backslash_and_slash_names_are_distinct() {
+	let out = temp_out("posix-backslash");
+	let gma = build_gma_from(&[("a\\b.txt", b"backslash"), ("a/b.txt", b"slash")]);
+	let summary = extract_gma(&test_conf(&out, 2), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a\\b.txt")).unwrap(), b"backslash");
+	assert_eq!(std::fs::read(out.join("a/b.txt")).unwrap(), b"slash");
+	assert_eq!((summary.entries, summary.bad_names), (2, 0));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_ntfs_distinct_letters_are_not_duplicates() {
+	let out = temp_out("windows-distinct-letters");
+	let gma = build_gma_from(&[
+		("a/ς.txt", b"final-sigma"),
+		("a/σ.txt", b"sigma"),
+		("b/ſ.txt", b"long-s"),
+		("b/s.txt", b"s"),
+	]);
+	let summary = extract_gma(&test_conf(&out, 2), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a/ς.txt")).unwrap(), b"final-sigma");
+	assert_eq!(std::fs::read(out.join("a/σ.txt")).unwrap(), b"sigma");
+	assert_eq!(std::fs::read(out.join("b/ſ.txt")).unwrap(), b"long-s");
+	assert_eq!(std::fs::read(out.join("b/s.txt")).unwrap(), b"s");
+	assert_eq!((summary.entries, summary.bad_names), (4, 0));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn reserved_addon_json_entries_do_not_overwrite_metadata_or_abort() {
+	let out = temp_out("addon-json-reserved");
+	let gma = build_gma_from(&[
+		("addon.json", b"evil"),
+		("addon.json/nested.txt", b"nested"),
+		("addons.json", b"similar"),
+		("lua/ok.lua", b"ok"),
+	]);
+	let summary = extract_gma(&test_conf(&out, 2), &mut Cursor::new(gma)).unwrap();
+	let metadata = std::fs::read_to_string(out.join("addon.json")).unwrap();
+	assert!(metadata.contains("Test Addon"), "unexpected addon.json: {metadata}");
+	assert!(!metadata.contains("evil"), "addon.json was overwritten: {metadata}");
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"evil");
+	assert_eq!(std::fs::read(out.join("badnames/1.unk")).unwrap(), b"nested");
+	assert_eq!(std::fs::read(out.join("addons.json")).unwrap(), b"similar");
+	assert_eq!(std::fs::read(out.join("lua/ok.lua")).unwrap(), b"ok");
+	assert_eq!((summary.entries, summary.bad_names), (4, 2));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
 fn oversized_entry_name_is_rejected() {
 	let long_name = "a".repeat(64 * 1024 + 1);
 	let gma = build_gma_from(&[(long_name.as_str(), b"x")]);
@@ -687,6 +802,56 @@ fn huge_declared_entry_does_not_overflow_or_panic() {
 	};
 	let err = extract_gma(&conf, &mut Cursor::new(gma)).unwrap_err();
 	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
+}
+
+struct ShrinkingFillBuf {
+	data: Vec<u8>,
+	pos: usize,
+	last_fill_without_consume: bool,
+}
+
+impl Read for ShrinkingFillBuf {
+	fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+		let remaining = &self.data[self.pos..];
+		let n = remaining.len().min(buf.len());
+		buf[..n].copy_from_slice(&remaining[..n]);
+		self.pos += n;
+		self.last_fill_without_consume = false;
+		Ok(n)
+	}
+}
+
+impl std::io::BufRead for ShrinkingFillBuf {
+	fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+		let len = if self.last_fill_without_consume {
+			self.data.len().saturating_sub(self.pos).min(1)
+		} else {
+			self.data.len().saturating_sub(self.pos)
+		};
+		self.last_fill_without_consume = true;
+		Ok(&self.data[self.pos..self.pos + len])
+	}
+
+	fn consume(&mut self, amt: usize) {
+		self.pos += amt;
+		self.last_fill_without_consume = false;
+	}
+}
+
+#[test]
+fn stream_engine_tolerates_shorter_repeated_fill_buf() {
+	let data = vec![0x5Au8; 8 * 1024];
+	let gma = build_gma_from(&[("a/data.bin", &data)]);
+	let out = temp_out("shrinking-fill-buf");
+	let mut reader = ShrinkingFillBuf {
+		data: gma,
+		pos: 0,
+		last_fill_without_consume: false,
+	};
+	let summary = extract_gma(&test_conf(&out, 1), &mut reader).unwrap();
+	assert_eq!(std::fs::read(out.join("a/data.bin")).unwrap(), data);
+	assert_eq!(summary.entries, 1);
+	let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
