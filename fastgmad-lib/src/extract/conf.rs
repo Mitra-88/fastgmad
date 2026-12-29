@@ -74,9 +74,17 @@ impl ExtractGmaConfig {
 							.ok_or(PrintHelp(Some("Expected a value after -out")))?,
 					);
 				}
-				"-stdin" => input = Some(ExtractGmadIn::Stdin),
+				"-stdin" => {
+					if input.is_some() {
+						return Err(PrintHelp(Some("Specify only one of -file or -stdin")));
+					}
+					input = Some(ExtractGmadIn::Stdin);
+				}
 				"--strict" => config.strict = true,
 				"-file" => {
+					if input.is_some() {
+						return Err(PrintHelp(Some("Specify only one of -file or -stdin")));
+					}
 					input = Some(ExtractGmadIn::File(
 						args.next()
 							.filter(|p| !p.is_empty())

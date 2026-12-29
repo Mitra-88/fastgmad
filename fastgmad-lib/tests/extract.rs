@@ -176,7 +176,7 @@ fn strict_crc_mismatch_fails_after_writing_the_files() {
 
 	let err = extract_gma_file(&conf, &gma_path).unwrap_err();
 
-	assert!(format!("{err}").contains("a/bad.txt"), "unexpected error: {err}");
+	assert!(format!("{err}").replace('\\', "/").contains("a/bad.txt"), "unexpected error: {err}");
 	assert_eq!(std::fs::read(out.join("a/bad.txt")).unwrap(), b"hello");
 	assert_eq!(std::fs::read(out.join("b/ok.txt")).unwrap(), b"hello");
 	let _ = std::fs::remove_dir_all(&out);
@@ -465,7 +465,7 @@ fn file_single_thread_reports_write_failures_and_strict_crc() {
 		..test_conf(&out, 1)
 	};
 	let err = extract_gma_file(&conf, &gma_path).unwrap_err();
-	assert!(format!("{err}").contains("bad/crc.txt"), "unexpected error: {err}");
+	assert!(format!("{err}").replace('\\', "/").contains("bad/crc.txt"), "unexpected error: {err}");
 	assert_eq!(std::fs::read(out.join("a/ok.txt")).unwrap(), b"hello");
 	assert_eq!(std::fs::read(out.join("bad/crc.txt")).unwrap(), b"hello");
 	let _ = std::fs::remove_dir_all(&out);
@@ -550,6 +550,143 @@ impl Read for ChunkedReader<'_> {
 		let len = buf.len().min(self.max_chunk);
 		self.data.read(&mut buf[..len])
 	}
+}
+
+#[test]
+fn path_aliases_are_treated_as_duplicates() {
+	let out = temp_out("aliases");
+	let gma = build_gma_from(&[("a/b.txt", b"first"), ("a/./b.txt", b"second"), ("a//b.txt", b"third")]);
+	let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a/b.txt")).unwrap(), b"first");
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"second");
+	assert_eq!(std::fs::read(out.join("badnames/1.unk")).unwrap(), b"third");
+	assert_eq!((summary.entries, summary.bad_names), (3, 2));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_aliases_and_invalid_names_go_to_badnames() {
+	let out = temp_out("windows-invalid");
+	let gma = build_gma_from(&[
+		("a/b.txt", b"slash"),
+		("a\\b.txt", b"backslash"),
+		("CON ", b"device-space"),
+		("foo:bar", b"ads"),
+		("CON/x", b"device-dir"),
+		("foo.", b"trailing-dot"),
+		("COM¹", b"superscript"),
+		("normal/ok.txt", b"ok"),
+	]);
+	let summary = extract_gma(&test_conf(&out, 2), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a/b.txt")).unwrap(), b"slash");
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"backslash");
+	assert_eq!(std::fs::read(out.join("badnames/1.unk")).unwrap(), b"device-space");
+	assert_eq!(std::fs::read(out.join("badnames/2.unk")).unwrap(), b"ads");
+	assert_eq!(std::fs::read(out.join("badnames/3.unk")).unwrap(), b"device-dir");
+	assert_eq!(std::fs::read(out.join("badnames/4.unk")).unwrap(), b"trailing-dot");
+	assert_eq!(std::fs::read(out.join("badnames/5.unk")).unwrap(), b"superscript");
+	assert_eq!(std::fs::read(out.join("normal/ok.txt")).unwrap(), b"ok");
+	assert_eq!(summary.bad_names, 6);
+	assert!(!out.join("foo").exists());
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn reserved_badnames_folder_is_collision_free() {
+	let out = temp_out("badnames-reserved");
+	let gma = build_gma_from(&[("badnames/0.unk", b"legit"), ("../evil", b"evil"), ("badnames", b"file")]);
+	let summary = extract_gma(&test_conf(&out, 2), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"legit");
+	assert_eq!(std::fs::read(out.join("badnames/1.unk")).unwrap(), b"evil");
+	assert_eq!(std::fs::read(out.join("badnames/2.unk")).unwrap(), b"file");
+	assert_eq!(summary.bad_names, 3);
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn oversized_entry_name_is_rejected() {
+	let long_name = "a".repeat(64 * 1024 + 1);
+	let gma = build_gma_from(&[(long_name.as_str(), b"x")]);
+	let out = temp_out("oversized-name");
+	let err = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("exceeds size limit"), "unexpected error: {err}");
+}
+
+#[test]
+fn version_zero_is_rejected() {
+	let gma = b"GMAD\x00".to_vec();
+	let out = temp_out("version-zero");
+	let err = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("unsupported GMA version 0"), "unexpected error: {err}");
+}
+
+#[test]
+fn strict_first_mismatch_uses_lowest_entry_index() {
+	let slow = vec![7u8; 4 * 1024 * 1024];
+	let fast = b"fast".to_vec();
+	let gma = build_gma_with_crc(&[
+		("a_slow.bin", &slow, crc32fast::hash(&slow) ^ 1),
+		("b_fast.bin", &fast, crc32fast::hash(&fast) ^ 1),
+	]);
+	let gma_path = write_gma("deterministic-strict", &gma);
+	let out = temp_out("deterministic-strict");
+	let conf = ExtractGmaConfig {
+		strict: true,
+		..test_conf(&out, 4)
+	};
+	let err = extract_gma_file(&conf, &gma_path).unwrap_err();
+	let message = format!("{err}");
+	assert!(message.contains("a_slow.bin"), "unexpected error: {message}");
+	assert!(message.contains("and 1 more"), "unexpected error: {message}");
+	let _ = std::fs::remove_dir_all(&out);
+	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
+fn zero_size_entries_work_with_small_memory_cap() {
+	let entries: Vec<String> = (0..200).map(|i| format!("empty/{i}.bin")).collect();
+	let refs: Vec<(&str, &[u8], u32)> = entries.iter().map(|name| (name.as_str(), &[][..], 0)).collect();
+	let gma = build_gma_with_crc(&refs);
+	let out = temp_out("zero-small-cap");
+	let conf = ExtractGmaConfig {
+		max_io_memory_usage: NonZeroUsize::new(1024).unwrap(),
+		..test_conf(&out, 4)
+	};
+	let summary = extract_gma(&conf, &mut Cursor::new(gma)).unwrap();
+	assert_eq!(summary.entries, 200);
+	for name in &entries {
+		assert_eq!(out.join(name).metadata().unwrap().len(), 0);
+	}
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn truncated_large_entry_declared_size_errors() {
+	let mut gma = build_gma_from(&[("big/cut.bin", b"x")]);
+	let index_size_offset = {
+		let mut offset = 4 + 1 + 16 + 1 + "Test Addon\0".len() + "{}\0".len() + "author\0".len() + 4 + 4;
+		offset += "big/cut.bin\0".len();
+		offset
+	};
+	gma[index_size_offset..index_size_offset + 8].copy_from_slice(&(256u64 * 1024 * 1024).to_le_bytes());
+	let out = temp_out("large-cut");
+	let err = extract_gma(&test_conf(&out, 4), &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
+}
+
+#[test]
+fn huge_declared_entry_does_not_overflow_or_panic() {
+	let mut gma = build_gma_from(&[("big/cut.bin", b"x")]);
+	let index_size_offset = 4 + 1 + 16 + 1 + "Test Addon\0".len() + "{}\0".len() + "author\0".len() + 4 + 4 + "big/cut.bin\0".len();
+	gma[index_size_offset..index_size_offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+	let out = temp_out("huge-declared");
+	let conf = ExtractGmaConfig {
+		max_io_memory_usage: NonZeroUsize::new(usize::MAX).unwrap(),
+		..test_conf(&out, 4)
+	};
+	let err = extract_gma(&conf, &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
 }
 
 #[test]

@@ -22,6 +22,12 @@ pub use conf::{ExtractGmadIn, PrintHelp};
 
 const COPY_CHUNK: u64 = 1 << 20;
 const SUMMARY_VERSION: u8 = 1;
+const MAX_HEADER_STRING: usize = 8 * 1024 * 1024;
+const MAX_ENTRY_NAME: usize = 64 * 1024;
+const MAX_ENTRIES: usize = 1_000_000;
+const MAX_IO_THREADS: usize = 64;
+const QUEUE_ENTRY_OVERHEAD: usize = 128;
+const STDIN_PREALLOC_LIMIT: u64 = 1 << 20;
 
 #[derive(Debug, serde::Serialize)]
 pub struct ExtractSummary {
@@ -42,7 +48,7 @@ impl ExtractSummary {
 struct CrcTally {
 	checked: AtomicUsize,
 	mismatched: AtomicUsize,
-	first_mismatch: Mutex<Option<PathBuf>>,
+	first_mismatch: Mutex<Option<(usize, PathBuf)>>,
 }
 
 fn gma_err(message: impl Into<String>) -> FastGmadError {
@@ -56,6 +62,8 @@ fn map_io<T>(res: std::io::Result<T>, context: &str) -> Result<T, FastGmadError>
 	res.map_err(|e| {
 		if e.kind() == std::io::ErrorKind::UnexpectedEof {
 			gma_err(format!("{context}: unexpected end of file, GMA is truncated"))
+		} else if e.kind() == std::io::ErrorKind::InvalidData {
+			gma_err(format!("{context}: {e}"))
 		} else {
 			FastGmadError::io(e, context, None)
 		}
@@ -116,9 +124,9 @@ fn read_header(r: &mut impl BufRead) -> Result<(Vec<u8>, Vec<u8>), FastGmadError
 	let mut version_buf = [0u8; 1];
 	map_io(r.read_exact(&mut version_buf), "reading GMA version")?;
 	let version = version_buf[0];
-	if version > GMA_VERSION {
+	if !(1..=GMA_VERSION).contains(&version) {
 		return Err(gma_err(format!(
-			"unsupported GMA version {version}, this tool supports up to version {GMA_VERSION}"
+			"unsupported GMA version {version}, this tool supports versions 1 to {GMA_VERSION}"
 		)));
 	}
 	if version != GMA_VERSION {
@@ -130,16 +138,16 @@ fn read_header(r: &mut impl BufRead) -> Result<(Vec<u8>, Vec<u8>), FastGmadError
 	let mut buf = Vec::new();
 	if version > 1 {
 		loop {
-			let content = map_io(r.read_nul_str(&mut buf), "reading required content")?;
+			let content = map_io(r.read_nul_str(&mut buf, MAX_HEADER_STRING), "reading required content")?;
 			if content.is_empty() {
 				break;
 			}
 		}
 	}
 
-	let title = map_io(r.read_nul_str(&mut buf), "reading addon name")?.to_vec();
-	let addon_json = map_io(r.read_nul_str(&mut buf), "reading addon description")?.to_vec();
-	map_io(r.skip_nul_str(), "reading addon author")?;
+	let title = map_io(r.read_nul_str(&mut buf, MAX_HEADER_STRING), "reading addon name")?.to_vec();
+	let addon_json = map_io(r.read_nul_str(&mut buf, MAX_HEADER_STRING), "reading addon description")?.to_vec();
+	map_io(r.skip_nul_str(MAX_HEADER_STRING), "reading addon author")?;
 	map_io(r.skip(4), "reading addon version")?;
 
 	Ok((title, addon_json))
@@ -190,7 +198,10 @@ fn read_index(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<(Vec<GmaE
 		if file_id == 0 {
 			break;
 		}
-		let name = map_io(r.read_nul_str(&mut buf), "reading file index")?.to_vec();
+		if entries.len() >= MAX_ENTRIES {
+			return Err(gma_err("file index has too many entries"));
+		}
+		let name = map_io(r.read_nul_str(&mut buf, MAX_ENTRY_NAME), "reading file index")?.to_vec();
 		let size = map_io(read_u64_le(r), "reading file index")?;
 		let crc = map_io(read_u32_le(r), "reading file index")?;
 
@@ -208,33 +219,70 @@ fn read_index(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<(Vec<GmaE
 	Ok((entries, bad_names))
 }
 
-fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut HashSet<String>) -> PathBuf {
-	let Ok(name) = std::str::from_utf8(raw) else {
-		return bad_path(out, bad_names, "is not valid UTF-8", raw);
-	};
+fn normalize_entry_path(raw: &[u8]) -> Result<PathBuf, &'static str> {
+	let name = std::str::from_utf8(raw).map_err(|_| "is not valid UTF-8")?;
 	if name.is_empty() {
-		return bad_path(out, bad_names, "is empty", raw);
+		return Err("is empty");
 	}
-	let path = Path::new(name);
-	if path
-		.components()
-		.any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-	{
-		return bad_path(out, bad_names, "escapes the output folder", raw);
+	let mut normalized = PathBuf::new();
+	let mut parts = 0usize;
+	for component in Path::new(name).components() {
+		match component {
+			Component::Normal(part) => {
+				let part = part.to_str().ok_or("is not valid UTF-8")?;
+				#[cfg(windows)]
+				validate_windows_component(part)?;
+				normalized.push(part);
+				parts += 1;
+			}
+			Component::CurDir => {}
+			Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+				return Err("escapes the output folder");
+			}
+		}
 	}
-	#[cfg(windows)]
-	if is_windows_device_name(path.file_name().and_then(|n| n.to_str())) {
-		return bad_path(out, bad_names, "is a reserved Windows device name", raw);
+	if parts == 0 {
+		return Err("is empty");
 	}
-	let key = if cfg!(any(windows, target_os = "macos")) {
-		name.to_lowercase()
+	Ok(normalized)
+}
+
+fn path_key(path: &Path) -> String {
+	let text = path.to_string_lossy().replace('\\', "/");
+	if cfg!(any(windows, target_os = "macos")) {
+		text.to_lowercase()
 	} else {
-		name.to_string()
+		text
+	}
+}
+
+fn is_reserved_badname_path(path: &Path) -> bool {
+	let Some(Component::Normal(first)) = path.components().next() else {
+		return false;
 	};
+	let Some(first) = first.to_str() else {
+		return false;
+	};
+	if cfg!(any(windows, target_os = "macos")) {
+		first.eq_ignore_ascii_case("badnames")
+	} else {
+		first == "badnames"
+	}
+}
+
+fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut HashSet<String>) -> PathBuf {
+	let normalized = match normalize_entry_path(raw) {
+		Ok(path) => path,
+		Err(reason) => return bad_path(out, bad_names, reason, raw),
+	};
+	if is_reserved_badname_path(&normalized) {
+		return bad_path(out, bad_names, "uses the reserved badnames folder", raw);
+	}
+	let key = path_key(&normalized);
 	if !seen.insert(key) {
 		return bad_path(out, bad_names, "is a duplicate entry", raw);
 	}
-	out.join(path)
+	out.join(normalized)
 }
 
 fn bad_path(out: &Path, bad_names: &mut u64, reason: &str, raw: &[u8]) -> PathBuf {
@@ -248,24 +296,52 @@ fn bad_path(out: &Path, bad_names: &mut u64, reason: &str, raw: &[u8]) -> PathBu
 }
 
 #[cfg(windows)]
-fn is_windows_device_name(name: Option<&str>) -> bool {
-	let Some(name) = name else { return false };
-	let stem = name.split('.').next().unwrap_or(name);
-	matches!(
-		stem.to_ascii_uppercase().as_str(),
+fn validate_windows_component(component: &str) -> Result<(), &'static str> {
+	if component.ends_with('.') || component.ends_with(' ') {
+		return Err("has a trailing dot or space");
+	}
+	if component
+		.chars()
+		.any(|c| c <= '\u{1f}' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+	{
+		return Err("contains a reserved Windows character");
+	}
+	let stem = component.split('.').next().unwrap_or(component).to_uppercase();
+	let reserved = matches!(
+		stem.as_str(),
 		"CON"
-			| "PRN" | "AUX"
-			| "NUL" | "COM1"
-			| "COM2" | "COM3"
-			| "COM4" | "COM5"
-			| "COM6" | "COM7"
-			| "COM8" | "COM9"
-			| "LPT1" | "LPT2"
-			| "LPT3" | "LPT4"
-			| "LPT5" | "LPT6"
-			| "LPT7" | "LPT8"
+			| "PRN"
+			| "AUX"
+			| "NUL"
+			| "COM1"
+			| "COM2"
+			| "COM3"
+			| "COM4"
+			| "COM5"
+			| "COM6"
+			| "COM7"
+			| "COM8"
+			| "COM9"
+			| "COM¹"
+			| "COM²"
+			| "COM³"
+			| "LPT1"
+			| "LPT2"
+			| "LPT3"
+			| "LPT4"
+			| "LPT5"
+			| "LPT6"
+			| "LPT7"
+			| "LPT8"
 			| "LPT9"
-	)
+			| "LPT¹"
+			| "LPT²"
+			| "LPT³"
+	);
+	if reserved {
+		return Err("is a reserved Windows device name");
+	}
+	Ok(())
 }
 
 fn create_output_dirs(entries: &[GmaEntry]) -> Result<(), FastGmadError> {
@@ -348,8 +424,8 @@ pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractS
 		let file = r.into_inner();
 		let failed_writes = AtomicUsize::new(0);
 		let mut scratch = Vec::new();
-		for entry in &entries {
-			write_entry_at(&file, entry, &mut scratch, &failed_writes, &tally)?;
+		for (index, entry) in entries.iter().enumerate() {
+			write_entry_at(&file, entry, &mut scratch, &failed_writes, &tally, index)?;
 		}
 		finish_failed_writes(failed_writes.load(Ordering::Relaxed))?;
 	} else {
@@ -365,22 +441,24 @@ fn write_entries_sequential(r: &mut impl BufRead, entries: &[GmaEntry], tally: &
 	profiling::scope!("write_entries_sequential");
 	let mut failed_writes = 0usize;
 	let mut scratch = Vec::new();
-	for entry in entries {
-		write_entry_streaming(r, &entry.path, entry.crc, entry.size, &mut scratch, &mut failed_writes, tally)?;
+	for (index, entry) in entries.iter().enumerate() {
+		write_entry_streaming(r, entry, index, &mut scratch, &mut failed_writes, tally)?;
 	}
 	finish_failed_writes(failed_writes)
 }
 
 fn write_entry_streaming(
 	r: &mut impl BufRead,
-	path: &Path,
-	crc: u32,
-	size: u64,
+	entry: &GmaEntry,
+	index: usize,
 	scratch: &mut Vec<u8>,
 	failed_writes: &mut usize,
 	tally: &CrcTally,
 ) -> Result<(), FastGmadError> {
 	profiling::scope!("write_entry_streaming");
+	let path = entry.path.as_path();
+	let crc = entry.crc;
+	let size = entry.size;
 	let mut file = match File::create(path) {
 		Ok(f) => f,
 		Err(e) => {
@@ -443,8 +521,12 @@ fn write_entry_streaming(
 		*failed_writes += 1;
 		return Ok(());
 	}
-	verify_crc(path, crc, hasher.finalize(), tally);
+	verify_crc(path, crc, hasher.finalize(), tally, index);
 	Ok(())
+}
+
+fn queue_cost(entry: &GmaEntry) -> Option<usize> {
+	usize::try_from(entry.size).ok()?.checked_add(QUEUE_ENTRY_OVERHEAD)
 }
 
 fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
@@ -482,73 +564,78 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 
 	let mut inline_failed_writes = 0usize;
 	let mut scratch = Vec::new();
-	let queued_entries = entries.iter().filter(|entry| entry.size <= conf.max_io_memory_usage.get() as u64).count();
-	let worker_count = conf.max_io_threads.get().min(queued_entries);
+	let cap = conf.max_io_memory_usage.get();
+	let queued_entries = entries.iter().filter(|entry| queue_cost(entry).is_some_and(|cost| cost <= cap)).count();
+	let worker_count = conf.max_io_threads.get().min(MAX_IO_THREADS).min(queued_entries);
 
-	std::thread::scope(|s| {
-		for _ in 0..worker_count {
-			s.spawn(|| {
-				profiling::scope!("stdin_worker");
-				loop {
-					let (index, buf) = {
-						let mut s = state.lock().unwrap();
-						loop {
-							if s.producer_done && s.queue.is_empty() {
-								return;
-							}
-							if let Some(item) = s.queue.pop_front() {
-								break item;
-							}
-							s = queue_cv.wait(s).unwrap();
-						}
-					};
-					let entry = &entries[index];
-					let path = entry.path.as_path();
-
-					let res = {
-						profiling::scope!("stdin_write_entry");
-						std::fs::write(path, &buf)
-					};
-					if res.is_ok() {
-						profiling::scope!("stdin_verify_crc");
-						verify_crc(path, entry.crc, crc32fast::hash(&buf), tally);
-					}
-					let mut s = state.lock().unwrap();
-					s.mem_used -= buf.len();
-					if let Err(e) = res {
-						s.failed_writes += 1;
-						log::warn!("Failed to write \"{}\": {}", path.display(), e);
-					}
-					drop(s);
-					mem_cv.notify_one();
-				}
-			});
-		}
-
+	let result = std::thread::scope(|s| -> Result<(), FastGmadError> {
 		let _guard = ProducerGuard {
 			state: &state,
 			queue_cv: &queue_cv,
 			mem_cv: &mem_cv,
 		};
 
+		for _ in 0..worker_count {
+			std::thread::Builder::new()
+				.spawn_scoped(s, || {
+					profiling::scope!("stdin_worker");
+					loop {
+						let (index, buf) = {
+							let mut s = state.lock().unwrap();
+							loop {
+								if s.producer_done && s.queue.is_empty() {
+									return;
+								}
+								if let Some(item) = s.queue.pop_front() {
+									break item;
+								}
+								s = queue_cv.wait(s).unwrap();
+							}
+						};
+						let entry = &entries[index];
+						let path = entry.path.as_path();
+
+						let res = {
+							profiling::scope!("stdin_write_entry");
+							std::fs::write(path, &buf)
+						};
+						if res.is_ok() {
+							profiling::scope!("stdin_verify_crc");
+							verify_crc(path, entry.crc, crc32fast::hash(&buf), tally, index);
+						}
+						let mut s = state.lock().unwrap();
+						if let Some(cost) = queue_cost(entry) {
+							s.mem_used = s.mem_used.saturating_sub(cost);
+						}
+						if let Err(e) = res {
+							s.failed_writes += 1;
+							log::warn!("Failed to write \"{}\": {}", path.display(), e);
+						}
+						drop(s);
+						mem_cv.notify_one();
+					}
+				})
+				.map_err(|e| FastGmadError::io(e, "spawning worker thread", None))?;
+		}
+
 		for (index, entry) in entries.iter().enumerate() {
-			if entry.size > conf.max_io_memory_usage.get() as u64 {
-				write_entry_streaming(r, &entry.path, entry.crc, entry.size, &mut scratch, &mut inline_failed_writes, tally)?;
+			let Some(cost) = queue_cost(entry).filter(|cost| *cost <= cap) else {
+				write_entry_streaming(r, entry, index, &mut scratch, &mut inline_failed_writes, tally)?;
 				continue;
-			}
+			};
 
 			{
 				profiling::scope!("queue_wait_memory");
 				let mut s = state.lock().unwrap();
-				while s.mem_used.saturating_add(entry.size as usize) > conf.max_io_memory_usage.get() {
+				while s.mem_used.saturating_add(cost) > cap {
 					s = mem_cv.wait(s).unwrap();
 				}
-				s.mem_used += entry.size as usize;
+				s.mem_used += cost;
 			}
 
 			let buf = {
 				profiling::scope!("stdin_read_entry");
-				let mut buf = Vec::with_capacity(entry.size as usize);
+				let mut buf = Vec::with_capacity(entry.size.min(STDIN_PREALLOC_LIMIT) as usize);
 				(&mut *r)
 					.take(entry.size)
 					.read_to_end(&mut buf)
@@ -568,8 +655,10 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 			}
 		}
 
-		Ok::<_, FastGmadError>(())
-	})?;
+		Ok(())
+	});
+
+	result?;
 
 	let mut s = state.lock().unwrap();
 	s.failed_writes += inline_failed_writes;
@@ -578,7 +667,7 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 
 fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
 	profiling::scope!("extract_entries_parallel");
-	let worker_count = conf.max_io_threads.get().min(entries.len());
+	let worker_count = conf.max_io_threads.get().min(MAX_IO_THREADS).min(entries.len());
 	if worker_count == 0 {
 		return Ok(());
 	}
@@ -587,40 +676,47 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 	let stop = AtomicBool::new(false);
 	let read_error: Mutex<Option<FastGmadError>> = Mutex::new(None);
 
-	std::thread::scope(|s| {
+	let spawn_result = std::thread::scope(|s| -> Result<(), FastGmadError> {
 		for _ in 0..worker_count {
-			s.spawn(|| {
-				profiling::scope!("file_worker");
-				let file = match File::open(gma_path) {
-					Ok(f) => f,
-					Err(e) => {
-						read_error
-							.lock()
-							.unwrap()
-							.get_or_insert(FastGmadError::io(e, "opening GMA file", Some(gma_path)));
-						stop.store(true, Ordering::Relaxed);
-						return;
-					}
-				};
-
-				let mut scratch: Vec<u8> = Vec::new();
-				loop {
-					if stop.load(Ordering::Relaxed) {
-						return;
-					}
-					let index = next_entry.fetch_add(1, Ordering::Relaxed);
-					let Some(entry) = entries.get(index) else {
-						return;
+			std::thread::Builder::new()
+				.spawn_scoped(s, || {
+					profiling::scope!("file_worker");
+					let file = match File::open(gma_path) {
+						Ok(f) => f,
+						Err(e) => {
+							read_error
+								.lock()
+								.unwrap()
+								.get_or_insert(FastGmadError::io(e, "opening GMA file", Some(gma_path)));
+							stop.store(true, Ordering::Relaxed);
+							return;
+						}
 					};
-					if let Err(e) = write_entry_at(&file, entry, &mut scratch, &failed_writes, tally) {
-						read_error.lock().unwrap().get_or_insert(e);
-						stop.store(true, Ordering::Relaxed);
-						return;
+
+					let mut scratch: Vec<u8> = Vec::new();
+					loop {
+						if stop.load(Ordering::Relaxed) {
+							return;
+						}
+						let index = next_entry.fetch_add(1, Ordering::Relaxed);
+						let Some(entry) = entries.get(index) else {
+							return;
+						};
+						if let Err(e) = write_entry_at(&file, entry, &mut scratch, &failed_writes, tally, index) {
+							read_error.lock().unwrap().get_or_insert(e);
+							stop.store(true, Ordering::Relaxed);
+							return;
+						}
 					}
-				}
-			});
+				})
+				.map_err(|e| {
+					stop.store(true, Ordering::Relaxed);
+					FastGmadError::io(e, "spawning worker thread", None)
+				})?;
 		}
+		Ok(())
 	});
+	spawn_result?;
 
 	if let Some(e) = read_error.into_inner().unwrap() {
 		return Err(e);
@@ -628,7 +724,14 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 	finish_failed_writes(failed_writes.load(Ordering::Relaxed))
 }
 
-fn write_entry_at(file: &File, entry: &GmaEntry, scratch: &mut Vec<u8>, failed_writes: &AtomicUsize, tally: &CrcTally) -> Result<(), FastGmadError> {
+fn write_entry_at(
+	file: &File,
+	entry: &GmaEntry,
+	scratch: &mut Vec<u8>,
+	failed_writes: &AtomicUsize,
+	tally: &CrcTally,
+	index: usize,
+) -> Result<(), FastGmadError> {
 	profiling::scope!("write_entry_at");
 	let path = entry.path.as_path();
 	let mut out = match File::create(path) {
@@ -658,11 +761,11 @@ fn write_entry_at(file: &File, entry: &GmaEntry, scratch: &mut Vec<u8>, failed_w
 		position += chunk as u64;
 		remaining -= chunk as u64;
 	}
-	verify_crc(path, entry.crc, hasher.finalize(), tally);
+	verify_crc(path, entry.crc, hasher.finalize(), tally, index);
 	Ok(())
 }
 
-fn verify_crc(path: &Path, expected: u32, actual: u32, tally: &CrcTally) {
+fn verify_crc(path: &Path, expected: u32, actual: u32, tally: &CrcTally, index: usize) {
 	if expected == 0 {
 		return;
 	}
@@ -671,7 +774,16 @@ fn verify_crc(path: &Path, expected: u32, actual: u32, tally: &CrcTally) {
 		return;
 	}
 	tally.mismatched.fetch_add(1, Ordering::Relaxed);
-	tally.first_mismatch.lock().unwrap().get_or_insert_with(|| path.to_path_buf());
+	{
+		let mut first = tally.first_mismatch.lock().unwrap();
+		let replace = match first.as_ref() {
+			Some((existing, _)) => index < *existing,
+			None => true,
+		};
+		if replace {
+			*first = Some((index, path.to_path_buf()));
+		}
+	}
 	log::warn!("CRC mismatch for \"{}\": stored {expected:08x}, computed {actual:08x}", path.display());
 }
 
@@ -679,7 +791,7 @@ fn summary(conf: &ExtractGmaConfig, entries: usize, bad_names: u64, tally: &CrcT
 	let crc_mismatch = tally.mismatched.load(Ordering::Relaxed);
 	if conf.strict && crc_mismatch > 0 {
 		let first = tally.first_mismatch.lock().unwrap();
-		let name = &first.as_ref().expect("every mismatch records its path").display();
+		let name = &first.as_ref().expect("every mismatch records its path").1.display();
 		let others = if crc_mismatch > 1 {
 			format!(" and {} more", crc_mismatch - 1)
 		} else {

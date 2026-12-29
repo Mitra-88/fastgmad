@@ -70,10 +70,17 @@ fn bin() -> Result<ExtractSummary, FastGmadBinError> {
 	let path = Path::new(&cmd);
 
 	if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gma")) {
-		let conf = ExtractGmaConfig {
-			out: path.with_extension(""),
-			..Default::default()
-		};
+		if let Some(extra) = args.next() {
+			let message = format!("Unexpected argument '{}'", extra.to_string_lossy());
+			return Err(FastGmadBinError::PrintHelp(Some(Box::leak(message.into_boxed_str()))));
+		}
+		let out = path.with_extension("");
+		if out.exists() && !out.is_dir() {
+			return Err(FastGmadBinError::PrintHelp(Some(
+				"Default output path exists as a file. Please specify an output folder with -out",
+			)));
+		}
+		let conf = ExtractGmaConfig { out, ..Default::default() };
 		extract(conf, ExtractGmadIn::File(cmd.into()))
 	} else if cmd.to_str() == Some("extract") {
 		let (conf, input) = ExtractGmaConfig::from_args(args).map_err(|h| FastGmadBinError::PrintHelp(h.0))?;

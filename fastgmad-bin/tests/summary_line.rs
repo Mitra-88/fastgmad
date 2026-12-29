@@ -80,7 +80,7 @@ fn strict_crc_mismatch_exits_one_and_names_the_file() {
 	let run = run_case("strict", &gma(HELLO_CRC ^ 1), &["--strict"]);
 	assert_eq!(run.code, 1);
 	assert_eq!(run.stdout, "");
-	assert!(run.stderr.contains("lua/a.lua"), "unexpected stderr: {}", run.stderr);
+	assert!(run.stderr.replace('\\', "/").contains("lua/a.lua"), "unexpected stderr: {}", run.stderr);
 	assert_eq!(std::fs::read(run.dir.join("out/lua/a.lua")).unwrap(), b"hello");
 	let _ = std::fs::remove_dir_all(&run.dir);
 }
@@ -101,4 +101,69 @@ fn no_arguments_exits_two_with_usage_on_stderr() {
 	assert_eq!(output.status.code(), Some(2));
 	assert!(output.stdout.is_empty());
 	assert!(String::from_utf8(output.stderr).unwrap().contains("Fastgmad"));
+}
+
+#[test]
+fn positional_extra_argument_exits_two() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-positional-extra", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let gma_path = dir.join("addon.gma");
+	std::fs::write(&gma_path, gma(HELLO_CRC)).unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.arg(&gma_path)
+		.arg("--strict")
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(2));
+	assert!(output.stdout.is_empty());
+	assert!(String::from_utf8(output.stderr).unwrap().contains("Unexpected argument"));
+	assert!(!dir.join("addon").exists());
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn positional_output_file_conflict_exits_two() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-positional-conflict", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let gma_path = dir.join("addon.gma");
+	std::fs::write(&gma_path, gma(HELLO_CRC)).unwrap();
+	std::fs::write(dir.join("addon"), b"not a directory").unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.arg(&gma_path)
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(2));
+	assert!(output.stdout.is_empty());
+	assert!(String::from_utf8(output.stderr).unwrap().contains("Default output path exists as a file"));
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn conflicting_file_and_stdin_exits_two() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-input-conflict", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let gma_path = dir.join("addon.gma");
+	std::fs::write(&gma_path, gma(HELLO_CRC)).unwrap();
+	for extra in [
+		vec!["-file", gma_path.to_str().unwrap(), "-stdin"],
+		vec!["-stdin", "-file", gma_path.to_str().unwrap()],
+	] {
+		let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+			.arg("extract")
+			.args(&extra)
+			.arg("-out")
+			.arg(dir.join("out"))
+			.stdin(Stdio::null())
+			.output()
+			.unwrap();
+		assert_eq!(output.status.code(), Some(2));
+		assert!(output.stdout.is_empty());
+		assert!(String::from_utf8(output.stderr).unwrap().contains("Specify only one"));
+	}
+	let _ = std::fs::remove_dir_all(&dir);
 }

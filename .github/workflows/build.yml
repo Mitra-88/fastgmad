@@ -20,7 +20,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   changes:
@@ -340,7 +340,10 @@ jobs:
           echo "</details>" >> body.md
 
       - name: Delete previous nightly release
-        run: gh release delete nightly --cleanup-tag --yes || true
+        run: |
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release delete nightly --cleanup-tag --yes
+          fi
 
       - name: Create nightly release
         run: |
