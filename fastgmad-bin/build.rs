@@ -1,9 +1,32 @@
+use vergen_gitcl::{Build, Emitter, Gitcl};
+
 fn main() {
 	println!("cargo:rerun-if-changed=build.rs");
 	println!("cargo:rerun-if-changed=src/usage.txt");
+	println!("cargo:rerun-if-env-changed=PROFILE");
+	println!("cargo:rerun-if-env-changed=TARGET");
+
+	let profile = match std::env::var("PROFILE").as_deref() {
+		Ok("release") => "release",
+		_ => "dev",
+	};
+	println!("cargo:rustc-env=FASTGMAD_BUILD_PROFILE={profile}");
+	let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
+	println!("cargo:rustc-env=FASTGMAD_BUILD_TARGET={target}");
+
+	let build = Build::builder().build_timestamp(true).build();
+	let gitcl = Gitcl::builder().sha(false).dirty(true).build();
+	Emitter::default()
+		.add_instructions(&build)
+		.expect("failed to add build instructions")
+		.add_instructions(&gitcl)
+		.expect("failed to add git instructions")
+		.emit()
+		.expect("failed to emit build metadata");
 
 	let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not set"));
 	let usage = std::fs::read_to_string(manifest_dir.join("src/usage.txt")).expect("failed to read usage.txt");
+	let usage = usage.trim_end();
 	let readme_path = manifest_dir
 		.parent()
 		.expect("fastgmad-bin has no workspace parent directory")

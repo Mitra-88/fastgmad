@@ -1,6 +1,6 @@
 [package]
 name = "fastgmad-bin"
-version = "0.8.0"
+version.workspace = true
 edition = "2024"
 authors = ["William Venner, Mitra-88"]
 license = "MIT OR Apache-2.0"
@@ -19,8 +19,12 @@ flamegraph = ["dep:flamegraph", "dep:clap"]
 [dependencies]
 fastgmad = { path = "../fastgmad-lib", features = ["binary"] }
 log = "0.4.35"
+owo-colors = "4.4.2"
 flamegraph = { version = "0.6.15", optional = true }
 clap = { version = "4.6.10", features = ["derive"], optional = true }
+
+[build-dependencies]
+vergen-gitcl = { version = "10.2.1", features = ["build"] }
 
 [[example]]
 name = "flamegraph_run"

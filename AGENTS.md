@@ -1,6 +1,6 @@
 # Agent Instructions
 
-Scope: `third_party/fastgmad`, extraction-only Rust fork of `gmad` for `.gma` addons (magic `GMAD`, format up to v3). `fastgmad-lib/` is package `fastgmad` (all logic); `fastgmad-bin/` is package `fastgmad-bin` (binary `fastgmad`, thin CLI). The parent project parses its stdout and bundles builds of this branch as `Src/Bin/<OS>/fastgmad[.exe]`.
+Scope: `third_party/fastgmad`, extraction-only Rust fork of `gmad` for `.gma` addons (magic `GMAD`, format up to v3). `fastgmad-lib/` is package `fastgmad` (all logic); `fastgmad-bin/` is package `fastgmad-bin` (binary `fastgmad`, thin CLI). The parent project parses its stdout and bundles builds of this branch as `resources/bin/<OS>/fastgmad[.exe]`.
 
 ## Commands
 
@@ -19,9 +19,9 @@ Scope: `third_party/fastgmad`, extraction-only Rust fork of `gmad` for `.gma` ad
 ## Layout and boundaries
 
 - `fastgmad-lib/src/extract/mod.rs`: header/index parsing, path sanitising, both engines, streaming and positional writers, CRC tally, `ExtractSummary`, and `profiling::scope!` spans. `extract/conf.rs`: `ExtractGmaConfig` and CLI parsing behind the `binary` feature. `error.rs`: `FastGmadError`/`FastGmadErrorKind`. `util.rs`: `BufReadEx`, `ReadSkip`.
-- Public API: `extract_gma(&ExtractGmaConfig, &mut impl BufRead)` and `extract_gma_file(&ExtractGmaConfig, &Path)` return `Result<ExtractSummary, FastGmadError>`. `ExtractSummary` serializes in fixed order: `v, entries, bad_names, crc_checked, crc_mismatch`. Both crates share version `0.8.0`; bump together (the release workflow reads the `fastgmad` version via `cargo metadata`).
-- `fastgmad-bin/src/main.rs`: stderr logger, dispatch, status line; stdin is wrapped in `BufReader::with_capacity(1 << 20, stdin.lock())` (1 MiB). Keep it thin; behavior belongs in `fastgmad-lib`.
-- `fastgmad-bin/build.rs`: rewrites the README usage block from `src/usage.txt` on every build; edit `usage.txt` for usage changes, keep both markers, and missing markers fail the build.
+- Public API: `extract_gma(&ExtractGmaConfig, &mut impl BufRead)` and `extract_gma_file(&ExtractGmaConfig, &Path)` return `Result<ExtractSummary, FastGmadError>`. `ExtractSummary` serializes in fixed order: `v, entries, bad_names, crc_checked, crc_mismatch`. Workspace version lives in `third_party/fastgmad/Cargo.toml` `[workspace.package].version`; both crates inherit it, and the root `Cargo.toml` mirrors it (the release workflow reads the `fastgmad` version via `cargo metadata`).
+- `fastgmad-bin/src/main.rs`: stderr logger, dispatch, help, version diagnostics, status line; stdin is wrapped in `BufReader::with_capacity(1 << 20, stdin.lock())` (1 MiB). Keep it thin; behavior belongs in `fastgmad-lib`.
+- `fastgmad-bin/build.rs`: emits build profile, target, timestamp, commit, and dirty state via `vergen-gitcl` and `PROFILE`/`TARGET`, then rewrites the README usage block from `src/usage.txt`; edit `usage.txt` for usage changes, keep both markers, and missing markers fail the build.
 - Tooling: `fastgmad-lib/benches/{common/mod.rs,extract_criterion.rs,extract_divan.rs}`; `fastgmad-lib/examples/puffin_profile.rs` behind the non-default `profile-with-puffin` feature (`profiling` has no backend by default); `fastgmad-bin/examples/flamegraph_run.rs` behind the non-default `flamegraph` feature (optional `flamegraph` and `clap` dependencies). Benchmarks use synthetic in-memory/temp fixtures; no bundled binary is touched.
 
 ## Rules to preserve
@@ -33,7 +33,8 @@ Scope: `third_party/fastgmad`, extraction-only Rust fork of `gmad` for `.gma` ad
 - Read errors and truncation abort hard as `InvalidGma` naming the entry. Per-entry create/write failures warn, count, and fail the run at the end (`finish_failed_writes`).
 - `entry_path`: non-UTF-8, empty, `..`/root/prefix, duplicate, and (Windows only) device names go to `<out>/badnames/N.unk`, still counted in `entries`. Duplicate keys are lowercased on Windows/macOS, exact on Linux.
 - `read_header`: magic, version (reject > 3, warn and read older), skip 16 bytes, required-content NUL loop when version > 1, title, addon JSON, skip author and 4-byte addon version. `write_addon_json`: a JSON object gets `title` only if absent; non-JSON becomes `{title, description}`.
-- CLI: a first arg ending in `.gma` (case-insensitive) extracts to the path without extension; otherwise the first arg must be `extract` with `-file`, `-out`, `-stdin`, `-max-io-threads`, `-max-io-memory-usage`, `--strict` (`-out` is required with `-stdin`). Unknown/missing args print usage on stderr and exit 2.
+- CLI: a first arg ending in `.gma` (case-insensitive) extracts to the path without extension; otherwise the first arg must be `extract` with `-file`, `-out`, `-stdin`, `-max-io-threads`, `-max-io-memory-usage`, `--strict` (`-out` is required with `-stdin`). `-h`/`--help` and `-V`/`--version` print to stdout and exit 0. Unknown/missing args print usage on stderr and exit 2.
+- Help and version output use `owo-colors` only when the target stream is a terminal; a non-empty `NO_COLOR` disables ANSI colors. `usage.txt` stays plain so `build.rs` can copy it into the README; the runtime adds the version title and build footer.
 - Exit codes: 0 success, 1 failure, 2 bad/missing args. On success with piped stdout print exactly one JSON line and nothing else; nothing on stdout when stdout is a terminal or on failure.
 - CRC: per-entry CRC32 hashed while copying (`crc32fast`); expected `0` means unrecorded and is not counted. `--strict` writes all files first, then exits 1 naming the first mismatch (`and N more`); without it mismatches only warn. The 4-byte trailer after the last entry is deliberately not checked.
 - Defaults: thread count is `available - 2`, capped at `available * 3 / 4`, clamped `1..=32` (unit test in `extract/conf.rs`); memory cap is 256 MiB.
@@ -41,7 +42,7 @@ Scope: `third_party/fastgmad`, extraction-only Rust fork of `gmad` for `.gma` ad
 ## Testing
 
 - `fastgmad-lib/tests/extract.rs` (18 tests): both engines, multi-chunk and zero-size entries, bad names, duplicates, Windows device names, truncation, write failures, CRC counting and `--strict`, partial-read coalescing through a 1 MiB `BufReader`, stdin memory-cap inline streaming, cross-engine/thread output-tree equivalence, and a seeded 60-GMA random roundtrip that alternates 1 and 4 threads (slow, hundreds of MB in temp). Extend it when touching extraction.
-- `fastgmad-bin/tests/summary_line.rs` runs the real binary via `CARGO_BIN_EXE_fastgmad` and pins the status line, exit codes, `--strict`, and the no-argument case. `main.rs` has a unit test for terminal suppression; `extract/conf.rs` has a unit test for the default thread count.
+- `fastgmad-bin/tests/summary_line.rs` runs the real binary via `CARGO_BIN_EXE_fastgmad` and pins the status line, exit codes, `--strict`, `--help`, `--version`, and the no-argument case. `main.rs` has unit tests for terminal suppression and `NO_COLOR` palette handling; `extract/conf.rs` has a unit test for the default thread count.
 
 ## Gotchas & quirks
 

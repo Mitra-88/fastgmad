@@ -1,12 +1,14 @@
-Fastgmad ⚡
+Fastgmad
 
-Extracting GMAs
----------------
-fastgmad extract -file path/to/gma.gma -out path/to/folder
-fastgmad extract -file path/to/gma.gma
-fastgmad extract -stdin -out path/to/folder
-fastgmad path/to/gma.gma
+Usage:
+  fastgmad <file.gma>
+  fastgmad extract -file <file.gma> [-out <dir>]
+  fastgmad extract -stdin -out <dir>
 
-Options
--------
---strict    Exit with code 1 when a file's stored CRC does not match its data
+Options:
+  -out <dir>                 Output folder (default: input without .gma)
+  -max-io-threads <n>        Worker threads (default: CPU-based)
+  -max-io-memory-usage <n>   Stdin memory cap in bytes (default: 268435456)
+  --strict                   Exit 1 on CRC mismatch
+  -h, --help                 Show this help
+  -V, --version              Show build details

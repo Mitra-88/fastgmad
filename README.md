@@ -18,6 +18,7 @@ Fastgmad is a fast, extraction-only fork of [WilliamVenner/fastgmad](https://git
 | Commands | Extraction only. `create`, `publish`, `update`, `-warninvalid`, and `-noprogress` are not included. |
 | CRC32 | Verifies each entry's stored CRC32 while extracting. `--strict` makes a mismatch fail the run. |
 | Piped output | A successful extraction writes one JSON summary line to stdout. |
+| Diagnostics | `--help` prints compact usage; `--version` prints the version, build profile, time, commit, and target. Colors respect `NO_COLOR`. |
 | Defaults | `-max-io-threads` defaults to `cores - 2` (capped at three quarters of available cores, clamped to `1..=32`); `-max-io-memory-usage` defaults to 256 MiB. |
 | Binaries | Nightly builds publish binaries for Windows x64, Linux x64, and macOS arm64. |
 
@@ -42,19 +43,20 @@ cargo build --release -p fastgmad-bin --bin fastgmad
 ## Usage
 <!--BEGINUSAGE><!-->
 ```
-Fastgmad ⚡
+Fastgmad
 
-Extracting GMAs
----------------
-fastgmad extract -file path/to/gma.gma -out path/to/folder
-fastgmad extract -file path/to/gma.gma
-fastgmad extract -stdin -out path/to/folder
-fastgmad path/to/gma.gma
+Usage:
+  fastgmad <file.gma>
+  fastgmad extract -file <file.gma> [-out <dir>]
+  fastgmad extract -stdin -out <dir>
 
-Options
--------
---strict    Exit with code 1 when a file's stored CRC does not match its data
-
+Options:
+  -out <dir>                 Output folder (default: input without .gma)
+  -max-io-threads <n>        Worker threads (default: CPU-based)
+  -max-io-memory-usage <n>   Stdin memory cap in bytes (default: 268435456)
+  --strict                   Exit 1 on CRC mismatch
+  -h, --help                 Show this help
+  -V, --version              Show build details
 ```
 <!--ENDUSAGE><!-->
 

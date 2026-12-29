@@ -100,7 +100,42 @@ fn no_arguments_exits_two_with_usage_on_stderr() {
 	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad")).stdin(Stdio::null()).output().unwrap();
 	assert_eq!(output.status.code(), Some(2));
 	assert!(output.stdout.is_empty());
-	assert!(String::from_utf8(output.stderr).unwrap().contains("Fastgmad"));
+	let stderr = String::from_utf8(output.stderr).unwrap();
+	assert!(stderr.contains("Fastgmad"));
+	assert!(stderr.contains("Usage:"));
+	assert!(stderr.contains("--strict"));
+}
+
+#[test]
+fn help_exits_zero_with_usage_on_stdout() {
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.arg("--help")
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(0));
+	assert!(output.stderr.is_empty());
+	let stdout = String::from_utf8(output.stdout).unwrap();
+	assert!(stdout.starts_with("Fastgmad "));
+	assert!(stdout.contains("Usage:"));
+	assert!(stdout.contains("Options:"));
+	assert!(stdout.contains("-max-io-threads"));
+}
+
+#[test]
+fn version_reports_build_details() {
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.arg("--version")
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(0));
+	assert!(output.stderr.is_empty());
+	let stdout = String::from_utf8(output.stdout).unwrap();
+	assert!(stdout.starts_with("Fastgmad "));
+	for label in ["Profile", "Built", "Commit", "Target"] {
+		assert!(stdout.contains(label), "missing {label} in: {stdout}");
+	}
 }
 
 #[test]
