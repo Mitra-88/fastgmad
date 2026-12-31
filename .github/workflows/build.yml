@@ -8,12 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: macOS arm64 runner label (use macos-15 if macos-26 queue is long)
-        type: choice
-        default: macos-26
-        options:
-          - macos-26
-          - macos-15
+        description: macOS arm64 runner label override (e.g. macos-15; leave empty to use MACOS_RUNNER or macos-26)
+        type: string
+        default: ''
 
 permissions:
   contents: write

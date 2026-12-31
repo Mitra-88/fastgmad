@@ -32,7 +32,8 @@ fn main() {
 		}
 		Err(FastGmadBinError::FastGmadError(err)) => {
 			eprintln!();
-			log::error!("{err}\n");
+			let message = escape_line_breaks(&err.to_string());
+			log::error!("{message}\n");
 			std::process::exit(1);
 		}
 		Err(FastGmadBinError::PrintHelp(None)) => {
@@ -40,7 +41,8 @@ fn main() {
 			std::process::exit(2);
 		}
 		Err(FastGmadBinError::PrintHelp(Some(msg))) => {
-			log::error!("{msg}\n");
+			let message = escape_line_breaks(msg);
+			log::error!("{message}\n");
 			let _ = print_help(Output::Stderr);
 			std::process::exit(2);
 		}
@@ -210,6 +212,23 @@ fn print_summary(summary: &ExtractSummary, out: &mut impl Write, piped: bool) ->
 	}
 	writeln!(out, "{}", summary.to_json())?;
 	out.flush()
+}
+
+fn escape_line_breaks(message: &str) -> String {
+	let mut escaped = String::with_capacity(message.len());
+	for ch in message.chars() {
+		match ch {
+			'\r' => escaped.push_str("\\r"),
+			'\n' => escaped.push_str("\\n"),
+			'\u{000B}' => escaped.push_str("\\x0B"),
+			'\u{000C}' => escaped.push_str("\\x0C"),
+			'\u{0085}' => escaped.push_str("\\u{0085}"),
+			'\u{2028}' => escaped.push_str("\\u{2028}"),
+			'\u{2029}' => escaped.push_str("\\u{2029}"),
+			_ => escaped.push(ch),
+		}
+	}
+	escaped
 }
 
 fn sanitize_log_lines(message: &str) -> Vec<String> {

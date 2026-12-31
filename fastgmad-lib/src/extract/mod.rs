@@ -3,10 +3,10 @@ use crate::{
 	error::{FastGmadError, FastGmadErrorKind},
 	util::{BufReadEx, ReadSkip},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
 	borrow::Cow,
-	collections::{HashMap, HashSet, VecDeque},
+	collections::{HashMap, VecDeque},
 	fs::File,
 	io::{BufRead, BufReader, BufWriter, Seek, Write},
 	path::{Component, Path, PathBuf},
@@ -26,11 +26,14 @@ const SUMMARY_VERSION: u8 = 1;
 const MAX_HEADER_STRING: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_NAME: usize = 64 * 1024;
 const MAX_ADDON_JSON_DEPTH: usize = 256;
+const MAX_PRETTY_ADDON_JSON: usize = 1 << 20;
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_IO_THREADS: usize = 64;
 const QUEUE_ENTRY_OVERHEAD: usize = 128;
 const BADNAMES_DIR: &str = "badnames";
 const RESERVED_TOP_LEVEL_NAMES: [&str; 2] = [BADNAMES_DIR, "addon.json"];
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 #[derive(Debug, serde::Serialize)]
 pub struct ExtractSummary {
@@ -90,6 +93,115 @@ fn validate_output_path(conf: &ExtractGmaConfig) -> Result<(), FastGmadError> {
 		));
 	}
 	Ok(())
+}
+
+struct LimitedBuffer {
+	bytes: Vec<u8>,
+	limit: usize,
+	exceeded: bool,
+}
+
+impl LimitedBuffer {
+	fn new(limit: usize) -> Self {
+		Self {
+			bytes: Vec::new(),
+			limit,
+			exceeded: false,
+		}
+	}
+}
+
+impl Write for LimitedBuffer {
+	fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+		if self.bytes.len().saturating_add(buf.len()) > self.limit {
+			self.exceeded = true;
+			return Err(std::io::Error::other("pretty JSON output limit exceeded"));
+		}
+		self.bytes.extend_from_slice(buf);
+		Ok(buf.len())
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+fn write_json_object<W: Write, T: Serialize>(writer: &mut W, value: &T) -> std::io::Result<()> {
+	let mut limited = LimitedBuffer::new(MAX_PRETTY_ADDON_JSON);
+	match serde_json::to_writer_pretty(&mut limited, value) {
+		Ok(()) => writer.write_all(&limited.bytes),
+		Err(_) if limited.exceeded => serde_json::to_writer(writer, value).map_err(std::io::Error::from),
+		Err(error) => Err(std::io::Error::from(error)),
+	}
+}
+
+fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+	if metadata.file_type().is_symlink() {
+		return true;
+	}
+	#[cfg(windows)]
+	{
+		use std::os::windows::fs::MetadataExt;
+		if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return true;
+		}
+	}
+	false
+}
+
+fn open_output_file(path: &Path) -> std::io::Result<File> {
+	match std::fs::symlink_metadata(path) {
+		Ok(metadata) if is_link_or_reparse(&metadata) => {
+			return Err(std::io::Error::other("refusing to write through a symbolic link or reparse point"));
+		}
+		Ok(_) => {}
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+		Err(error) => return Err(error),
+	}
+	File::create(path)
+}
+
+fn write_output_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+	open_output_file(path)?.write_all(data)
+}
+
+fn ensure_safe_dir_chain(out: &Path, dir: &Path) -> std::io::Result<bool> {
+	let Ok(relative) = dir.strip_prefix(out) else {
+		return Ok(false);
+	};
+	let mut current = out.to_path_buf();
+	for component in relative.components() {
+		let Component::Normal(part) = component else {
+			return Ok(false);
+		};
+		current.push(part);
+		match std::fs::symlink_metadata(&current) {
+			Ok(metadata) => {
+				if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+					return Ok(false);
+				}
+			}
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&current) {
+				Ok(()) => {}
+				Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+					let metadata = std::fs::symlink_metadata(&current)?;
+					if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+						return Ok(false);
+					}
+				}
+				Err(error) => return Err(error),
+			},
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(true)
+}
+
+fn same_existing_file(first: &Path, second: &Path) -> bool {
+	match (std::fs::canonicalize(first), std::fs::canonicalize(second)) {
+		(Ok(first), Ok(second)) => first == second,
+		_ => false,
+	}
 }
 
 fn finish_failed_writes(failed: usize) -> Result<(), FastGmadError> {
@@ -213,14 +325,14 @@ fn write_addon_json(conf: &ExtractGmaConfig, title: &[u8], addon_json: &[u8]) ->
 	log::debug!("Writing addon.json...");
 	let addon_json = addon_json.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(addon_json);
 	let path = conf.out.join("addon.json");
-	let mut f = BufWriter::new(File::create(&path).map_err(|e| FastGmadError::io(e, "creating addon.json", Some(&path)))?);
+	let mut f = BufWriter::new(open_output_file(&path).map_err(|e| FastGmadError::io(e, "creating addon.json", Some(&path)))?);
 
 	let res = if let Some(mut kv) = parse_addon_json(addon_json) {
 		kv.entry("title".to_string())
 			.or_insert_with(|| serde_json::Value::String(String::from_utf8_lossy(title).into_owned()));
-		serde_json::to_writer_pretty(&mut f, &kv)
+		write_json_object(&mut f, &kv)
 	} else {
-		serde_json::to_writer_pretty(
+		write_json_object(
 			&mut f,
 			&StubAddonJson {
 				title: String::from_utf8_lossy(title),
@@ -228,7 +340,7 @@ fn write_addon_json(conf: &ExtractGmaConfig, title: &[u8], addon_json: &[u8]) ->
 			},
 		)
 	};
-	res.map_err(|e| FastGmadError::io(std::io::Error::from(e), "writing addon.json", Some(&path)))?;
+	res.map_err(|e| FastGmadError::io(e, "writing addon.json", Some(&path)))?;
 	f.flush().map_err(|e| FastGmadError::io(e, "writing addon.json", Some(&path)))?;
 	Ok(())
 }
@@ -247,7 +359,7 @@ fn read_index(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<(Vec<GmaE
 	let mut buf = Vec::new();
 	let mut offset = 0u64;
 	let mut bad_names = 0u64;
-	let mut seen: HashSet<String> = HashSet::new();
+	let mut seen = SeenPaths::default();
 
 	loop {
 		let file_id = map_io(read_u32_le(r), "reading file index")?;
@@ -273,6 +385,26 @@ fn read_index(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<(Vec<GmaE
 	}
 
 	Ok((entries, bad_names))
+}
+
+fn redirect_existing_targets(out: &Path, entries: &mut [GmaEntry], bad_names: &mut u64) {
+	let badnames_root = out.join(BADNAMES_DIR);
+	for entry in entries {
+		if entry.path.parent() == Some(badnames_root.as_path()) {
+			continue;
+		}
+		let exists = match std::fs::symlink_metadata(&entry.path) {
+			Ok(metadata) => metadata.file_type().is_file() || is_link_or_reparse(&metadata),
+			Err(_) => false,
+		};
+		if exists {
+			let original = entry.path.clone();
+			let index = *bad_names;
+			entry.path = badnames_root.join(format!("{index}.unk"));
+			log::warn!("Entry \"{}\" already exists, writing to {BADNAMES_DIR}/{index}.unk", original.display());
+			*bad_names += 1;
+		}
+	}
 }
 
 fn normalize_entry_path(raw: &[u8]) -> Result<PathBuf, &'static str> {
@@ -316,17 +448,49 @@ fn component_too_long(component: &str) -> bool {
 	component.len() > 255
 }
 
-#[cfg(any(windows, test))]
-fn windows_path_key(text: &str) -> String {
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+	fn CharUpperBuffW(buffer: *mut u16, length: u32) -> u32;
+}
+
+#[cfg(windows)]
+fn windows_uppercase(text: &str) -> String {
+	let mut units: Vec<u16> = text.encode_utf16().collect();
+	for unit in &mut units {
+		unsafe {
+			CharUpperBuffW(std::ptr::from_mut(unit), 1);
+		}
+	}
+	String::from_utf16(&units).unwrap_or_else(|_| text.to_string())
+}
+
+#[cfg(all(test, not(windows)))]
+fn windows_uppercase(text: &str) -> String {
 	let mut key = String::with_capacity(text.len());
 	for ch in text.chars() {
-		match ch {
-			'\\' => key.push('/'),
-			'ẞ' | 'K' | 'ǅ' => key.push(ch),
-			_ => key.extend(ch.to_lowercase()),
+		let code = ch as u32;
+		let keep = matches!(ch, 'ς' | 'ſ' | 'ß' | 'ǅ' | 'Ǆ' | 'K' | 'Å')
+			|| code > 0xFFFF
+			|| (0x10D0..=0x10FF).contains(&code)
+			|| (0x1C90..=0x1CBF).contains(&code);
+		if keep {
+			key.push(ch);
+			continue;
+		}
+		let mut upper = ch.to_uppercase();
+		match (upper.next(), upper.next()) {
+			(Some(first), None) => key.push(first),
+			_ => key.push(ch),
 		}
 	}
 	key
+}
+
+#[cfg(any(windows, test))]
+fn windows_path_key(text: &str) -> String {
+	let normalized = text.replace('\\', "/");
+	windows_uppercase(&normalized)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -372,7 +536,70 @@ fn is_reserved_top_level_path(path: &Path) -> bool {
 	RESERVED_TOP_LEVEL_NAMES.iter().any(|name| path_key(Path::new(name)) == key)
 }
 
-fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut HashSet<String>) -> PathBuf {
+#[derive(Default)]
+struct SeenNode {
+	is_file: bool,
+	children: HashMap<String, usize>,
+}
+
+struct SeenPaths {
+	nodes: Vec<SeenNode>,
+}
+
+impl Default for SeenPaths {
+	fn default() -> Self {
+		Self {
+			nodes: vec![SeenNode::default()],
+		}
+	}
+}
+
+impl SeenPaths {
+	fn classify_and_insert(&mut self, key: &str) -> Result<(), &'static str> {
+		let parts: Vec<&str> = key.split('/').collect();
+		let mut node_index = 0;
+		for (position, part) in parts.iter().enumerate() {
+			if self.nodes[node_index].is_file {
+				return Err("conflicts with a file entry");
+			}
+			let is_last = position + 1 == parts.len();
+			if is_last {
+				if let Some(&child_index) = self.nodes[node_index].children.get(*part) {
+					if self.nodes[child_index].is_file {
+						return Err("is a duplicate entry");
+					}
+					if !self.nodes[child_index].children.is_empty() {
+						return Err("conflicts with a directory entry");
+					}
+					self.nodes[child_index].is_file = true;
+				} else {
+					self.nodes.push(SeenNode {
+						is_file: true,
+						children: HashMap::new(),
+					});
+					let child_index = self.nodes.len() - 1;
+					self.nodes[node_index].children.insert((*part).to_owned(), child_index);
+				}
+				return Ok(());
+			}
+			let child_index = if let Some(&child_index) = self.nodes[node_index].children.get(*part) {
+				child_index
+			} else {
+				self.nodes.push(SeenNode::default());
+				let child_index = self.nodes.len() - 1;
+				self.nodes[node_index].children.insert((*part).to_owned(), child_index);
+				child_index
+			};
+			if self.nodes[child_index].is_file {
+				return Err("conflicts with a file entry");
+			}
+			node_index = child_index;
+		}
+		Ok(())
+	}
+}
+
+fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut SeenPaths) -> PathBuf {
 	let normalized = match normalize_entry_path(raw) {
 		Ok(path) => path,
 		Err(reason) => return bad_path(out, bad_names, reason, raw),
@@ -381,20 +608,8 @@ fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut HashSet<St
 		return bad_path(out, bad_names, "uses a reserved output name", raw);
 	}
 	let key = path_key(&normalized);
-	if seen.contains(&format!("f:{key}")) {
-		return bad_path(out, bad_names, "is a duplicate entry", raw);
-	}
-	if seen.contains(&format!("d:{key}")) {
-		return bad_path(out, bad_names, "conflicts with a directory entry", raw);
-	}
-	for (index, _) in key.match_indices('/') {
-		if seen.contains(&format!("f:{}", &key[..index])) {
-			return bad_path(out, bad_names, "conflicts with a file entry", raw);
-		}
-	}
-	seen.insert(format!("f:{key}"));
-	for (index, _) in key.match_indices('/') {
-		seen.insert(format!("d:{}", &key[..index]));
+	if let Err(reason) = seen.classify_and_insert(&key) {
+		return bad_path(out, bad_names, reason, raw);
 	}
 	out.join(normalized)
 }
@@ -462,6 +677,7 @@ fn validate_windows_component(component: &str) -> Result<(), &'static str> {
 
 fn create_output_dirs(entries: &mut [GmaEntry], out: &Path, bad_names: &mut u64) -> Result<(), FastGmadError> {
 	profiling::scope!("create_output_dirs");
+	let badnames_root = out.join(BADNAMES_DIR);
 	let mut dir_results: HashMap<PathBuf, bool> = HashMap::new();
 	let mut badnames_needed = false;
 	for entry in entries {
@@ -472,21 +688,29 @@ fn create_output_dirs(entries: &mut [GmaEntry], out: &Path, bad_names: &mut u64)
 		let created = match dir_results.get(&parent) {
 			Some(&created) => created,
 			None => {
-				let created = match std::fs::create_dir_all(&parent) {
-					Ok(()) => true,
+				let created = match ensure_safe_dir_chain(out, &parent) {
+					Ok(safe) => safe,
 					Err(e) => {
 						log::warn!("Failed to create directory \"{}\": {}", parent.display(), e);
 						false
 					}
 				};
-				dir_results.insert(parent, created);
+				dir_results.insert(parent.clone(), created);
 				created
 			}
 		};
 		if !created {
-			let path = out.join(BADNAMES_DIR).join(format!("{bad_names}.unk"));
+			if parent == badnames_root {
+				return Err(FastGmadError::io(
+					std::io::Error::other("badnames directory is a link or cannot be created"),
+					"creating directory",
+					Some(&parent),
+				));
+			}
+			let index = *bad_names;
+			let path = badnames_root.join(format!("{index}.unk"));
 			log::warn!(
-				"Entry \"{}\" has a parent directory that cannot be created, writing to {BADNAMES_DIR}/{bad_names}.unk",
+				"Entry \"{}\" has a parent directory that cannot be created, writing to {BADNAMES_DIR}/{index}.unk",
 				entry.path.display()
 			);
 			entry.path = path;
@@ -495,8 +719,17 @@ fn create_output_dirs(entries: &mut [GmaEntry], out: &Path, bad_names: &mut u64)
 		}
 	}
 	if badnames_needed {
-		let badnames = out.join(BADNAMES_DIR);
-		std::fs::create_dir_all(&badnames).map_err(|e| FastGmadError::io(e, "creating directory", Some(&badnames)))?;
+		match ensure_safe_dir_chain(out, &badnames_root) {
+			Ok(true) => {}
+			Ok(false) => {
+				return Err(FastGmadError::io(
+					std::io::Error::other("badnames directory is a link or cannot be created"),
+					"creating directory",
+					Some(&badnames_root),
+				));
+			}
+			Err(e) => return Err(FastGmadError::io(e, "creating directory", Some(&badnames_root))),
+		}
 	}
 	Ok(())
 }
@@ -518,6 +751,7 @@ pub fn extract_gma(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<Extr
 	}
 	write_addon_json(conf, &title, &addon_json)?;
 	let (mut entries, mut bad_names) = read_index(conf, r)?;
+	redirect_existing_targets(&conf.out, &mut entries, &mut bad_names);
 	create_output_dirs(&mut entries, &conf.out, &mut bad_names)?;
 
 	let tally = CrcTally::default();
@@ -545,6 +779,9 @@ pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractS
 	let mut r = BufReader::with_capacity(1 << 20, file);
 
 	let (title, addon_json) = read_header(&mut r)?;
+	if same_existing_file(path, &conf.out.join("addon.json")) {
+		return Err(gma_err("refusing to overwrite the input GMA file with addon.json"));
+	}
 	{
 		profiling::scope!("create_output_dir");
 		std::fs::create_dir_all(&conf.out).map_err(|e| FastGmadError::io(e, "creating output directory", Some(&conf.out)))?;
@@ -562,6 +799,7 @@ pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractS
 			.checked_add(data_start)
 			.ok_or_else(|| gma_err("GMA file index is too large"))?;
 	}
+	redirect_existing_targets(&conf.out, &mut entries, &mut bad_names);
 	create_output_dirs(&mut entries, &conf.out, &mut bad_names)?;
 	let tally = CrcTally::default();
 	if conf.max_io_threads.get() == 1 || entries.len() <= 1 {
@@ -604,7 +842,7 @@ fn write_entry_streaming(
 	let path = entry.path.as_path();
 	let crc = entry.crc;
 	let size = entry.size;
-	let mut file = match File::create(path) {
+	let mut file = match open_output_file(path) {
 		Ok(f) => f,
 		Err(e) => {
 			log::warn!("Failed to create \"{}\": {}", path.display(), e);
@@ -689,15 +927,18 @@ fn write_entry_streaming(
 }
 
 fn queue_cost(entry: &GmaEntry) -> Option<usize> {
-	if entry.size > isize::MAX as u64 {
+	if entry.size >= isize::MAX as u64 {
 		return None;
 	}
 	usize::try_from(entry.size).ok()?.checked_add(QUEUE_ENTRY_OVERHEAD)
 }
 
-fn allocate_queued_buffer(size: u64) -> Vec<u8> {
-	let size = usize::try_from(size).expect("queued entry size fits in memory");
-	vec![0u8; size]
+fn try_allocate_queued_buffer(size: u64) -> Option<Vec<u8>> {
+	let size = usize::try_from(size).ok()?;
+	let mut buf = Vec::new();
+	buf.try_reserve_exact(size).ok()?;
+	buf.resize(size, 0);
+	Some(buf)
 }
 
 fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
@@ -768,7 +1009,7 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 
 						let res = {
 							profiling::scope!("stdin_write_entry");
-							std::fs::write(path, &buf)
+							write_output_file(path, &buf)
 						};
 						if res.is_ok() {
 							profiling::scope!("stdin_verify_crc");
@@ -805,12 +1046,22 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 				s.mem_used += cost;
 			}
 
-			let buf = {
-				profiling::scope!("stdin_read_entry");
-				let mut buf = allocate_queued_buffer(entry.size);
-				r.read_exact(&mut buf).map_err(|e| entry_truncated(e, &entry.path))?;
-				buf
+			let mut buf = match try_allocate_queued_buffer(entry.size) {
+				Some(buf) => buf,
+				None => {
+					{
+						let mut s = state.lock().unwrap();
+						s.mem_used = s.mem_used.saturating_sub(cost);
+					}
+					mem_cv.notify_one();
+					write_entry_streaming(r, entry, index, &mut scratch, &mut inline_failed_writes, tally)?;
+					continue;
+				}
 			};
+			{
+				profiling::scope!("stdin_read_entry");
+				r.read_exact(&mut buf).map_err(|e| entry_truncated(e, &entry.path))?;
+			}
 
 			{
 				profiling::scope!("stdin_enqueue");
@@ -916,7 +1167,7 @@ fn write_entry_at(
 	tally: &CrcTally,
 	index: usize,
 ) -> Result<(), FastGmadError> {
-	write_entry_at_with(file, entry, scratch, failed_writes, tally, index, |path| File::create(path))
+	write_entry_at_with(file, entry, scratch, failed_writes, tally, index, open_output_file)
 }
 
 fn write_entry_at_with<W: Write>(
@@ -1052,7 +1303,7 @@ mod tests {
 	fn windows_console_device_names_and_trimmed_stems_go_to_badnames() {
 		let out = Path::new("out");
 		let mut bad_names = 0;
-		let mut seen = HashSet::new();
+		let mut seen = SeenPaths::default();
 		for (index, raw) in [b"CONIN$".as_slice(), b"conout$.txt", b"NUL .txt", b"NUL  .txt"].into_iter().enumerate() {
 			assert_eq!(entry_path(out, raw, &mut bad_names, &mut seen), bad_names_path(out, index as u64));
 			assert_eq!(bad_names, index as u64 + 1);
@@ -1069,7 +1320,7 @@ mod tests {
 	fn reserved_top_level_output_names_go_to_badnames() {
 		let out = Path::new("out");
 		let mut bad_names = 0;
-		let mut seen = HashSet::new();
+		let mut seen = SeenPaths::default();
 		let reserved = [b"addon.json".as_slice(), b"addon.json/nested.txt", b"badnames", b"badnames/file.txt"];
 		for (index, raw) in reserved.into_iter().enumerate() {
 			assert_eq!(entry_path(out, raw, &mut bad_names, &mut seen), bad_names_path(out, index as u64));
@@ -1085,7 +1336,7 @@ mod tests {
 	fn reserved_top_level_output_names_ignore_case() {
 		let out = Path::new("out");
 		let mut bad_names = 0;
-		let mut seen = HashSet::new();
+		let mut seen = SeenPaths::default();
 		let reserved = [b"ADDON.JSON".as_slice(), b"Addon.Json/nested.txt", b"BADNAMES", b"BadNames/file.txt"];
 		for (index, raw) in reserved.into_iter().enumerate() {
 			assert_eq!(entry_path(out, raw, &mut bad_names, &mut seen), bad_names_path(out, index as u64));
@@ -1121,6 +1372,9 @@ mod tests {
 		assert_eq!(windows_path_key("Σ.txt"), windows_path_key("σ.txt"));
 		assert_eq!(windows_path_key("Ǆ.txt"), windows_path_key("ǆ.txt"));
 		assert_eq!(windows_path_key("AbC.txt"), windows_path_key("aBc.txt"));
+		assert_ne!(windows_path_key("Å.txt"), windows_path_key("Å.txt"));
+		assert_ne!(windows_path_key("ა.txt"), windows_path_key("Ა.txt"));
+		assert_ne!(windows_path_key("𐐀.txt"), windows_path_key("𐐨.txt"));
 	}
 
 	#[test]
@@ -1131,10 +1385,11 @@ mod tests {
 	#[test]
 	fn queued_buffer_capacity_matches_declared_size() {
 		for size in [0u64, 1, 1024 * 1024 + 17, 16 * 1024 * 1024] {
-			let buf = allocate_queued_buffer(size);
+			let buf = try_allocate_queued_buffer(size).unwrap();
 			assert_eq!(buf.len(), size as usize);
 			assert_eq!(buf.capacity(), size as usize);
 		}
+		assert!(try_allocate_queued_buffer(isize::MAX as u64).is_none());
 	}
 
 	struct FailingWriter;

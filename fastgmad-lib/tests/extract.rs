@@ -1,4 +1,5 @@
 use fastgmad::extract::{ExtractGmaConfig, extract_gma, extract_gma_file};
+use serde::Deserialize;
 use std::{
 	io::{BufRead, BufReader, Cursor, Read, Write},
 	num::NonZeroUsize,
@@ -46,6 +47,53 @@ fn build_gma_with_meta(title: &str, addon_json: &[u8], entries: &[(&str, &[u8], 
 		b.extend_from_slice(data);
 	}
 	b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gma_full(
+	version: u8,
+	required_content: &[&str],
+	steam_id: u64,
+	timestamp: u64,
+	author: &str,
+	addon_version: u32,
+	entries: &[(u32, &str, &[u8], u32)],
+) -> Vec<u8> {
+	let mut b = Vec::new();
+	b.extend_from_slice(b"GMAD");
+	b.push(version);
+	b.extend_from_slice(&steam_id.to_le_bytes());
+	b.extend_from_slice(&timestamp.to_le_bytes());
+	if version > 1 {
+		for item in required_content {
+			push_nul(&mut b, item);
+		}
+		b.push(0);
+	}
+	push_nul(&mut b, "Test Addon");
+	push_nul(&mut b, "{}");
+	push_nul(&mut b, author);
+	b.extend_from_slice(&addon_version.to_le_bytes());
+	for (file_id, name, data, crc) in entries {
+		b.extend_from_slice(&file_id.to_le_bytes());
+		push_nul(&mut b, name);
+		b.extend_from_slice(&(data.len() as u64).to_le_bytes());
+		b.extend_from_slice(&crc.to_le_bytes());
+	}
+	b.extend_from_slice(&0u32.to_le_bytes());
+	for (_, _, data, _) in entries {
+		b.extend_from_slice(data);
+	}
+	b
+}
+
+fn build_gma_version(version: u8, required_content: &[&str], entries: &[(&str, &[u8])]) -> Vec<u8> {
+	let indexed: Vec<(u32, &str, &[u8], u32)> = entries
+		.iter()
+		.enumerate()
+		.map(|(index, (name, data))| (index as u32 + 1, *name, *data, 0))
+		.collect();
+	build_gma_full(version, required_content, 0, 0, "author", 0, &indexed)
 }
 
 fn write_gma(tag: &str, bytes: &[u8]) -> PathBuf {
@@ -151,6 +199,128 @@ fn rejects_truncated_gma() {
 	let out = temp_out("truncated");
 	let err = extract_gma(&test_conf(&out, 4), &mut Cursor::new(gma)).unwrap_err();
 	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
+}
+
+#[test]
+fn rejects_bad_magic() {
+	let mut gma = build_gma_from(&[("a.txt", b"hello")]);
+	gma[..4].copy_from_slice(b"BAD!");
+	let out = temp_out("bad-magic");
+	let err = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("bad magic"), "unexpected error: {err}");
+	assert!(!out.exists());
+}
+
+#[test]
+fn accepts_versions_one_to_three_with_required_content() {
+	let cases: &[(u8, &[&str])] = &[(1, &[]), (2, &["gameinfo.txt", "models/foo.mdl"]), (3, &["gameinfo.txt"])];
+	for &(version, required_content) in cases {
+		let gma = build_gma_version(version, required_content, &[("a.txt", b"hello")]);
+		let out = temp_out(&format!("version-{version}"));
+		let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+		assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello", "version {version}");
+		assert_eq!((summary.entries, summary.bad_names), (1, 0), "version {version}");
+		let _ = std::fs::remove_dir_all(&out);
+	}
+}
+
+#[test]
+fn rejects_version_above_supported() {
+	let gma = build_gma_full(4, &[], 0, 0, "author", 0, &[(1, "a.txt", b"hello", 0)]);
+	let out = temp_out("version-4");
+	let err = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("unsupported GMA version 4"), "unexpected error: {err}");
+	assert!(!out.exists());
+}
+
+#[test]
+fn ignores_identity_author_and_addon_version_fields() {
+	let entries = [(1u32, "a.txt", b"hello".as_slice(), 0u32)];
+	let gma = build_gma_full(
+		3,
+		&["required/content.txt"],
+		0x0123_4567_89AB_CDEF,
+		0x1122_3344_5566_7788,
+		"Different Author",
+		4242,
+		&entries,
+	);
+	let out = temp_out("header-fields");
+	let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello");
+	assert_eq!((summary.entries, summary.bad_names), (1, 0));
+	let json = std::fs::read_to_string(out.join("addon.json")).unwrap();
+	assert!(json.contains("\"title\": \"Test Addon\""), "unexpected addon.json: {json}");
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn ignores_non_sequential_file_numbers() {
+	let entries = [(42u32, "a.txt", b"A".as_slice(), 0u32), (7, "b.txt", b"B".as_slice(), 0u32)];
+	let gma = build_gma_full(3, &[], 0, 0, "author", 0, &entries);
+	let out = temp_out("odd-file-ids");
+	let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"A");
+	assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"B");
+	assert_eq!((summary.entries, summary.bad_names), (2, 0));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn missing_input_file_is_reported() {
+	let missing = temp_out("missing-input").with_extension("gma");
+	let _ = std::fs::remove_file(&missing);
+	let out = temp_out("missing-input-out");
+	let err = extract_gma_file(&test_conf(&out, 1), &missing).unwrap_err();
+	assert!(format!("{err}").contains("opening GMA file"), "unexpected error: {err}");
+	assert!(!out.exists());
+}
+
+#[test]
+fn rooted_and_absolute_entry_names_go_to_badnames() {
+	let mut bad_names: Vec<&str> = vec!["/absolute.txt"];
+	#[cfg(windows)]
+	{
+		bad_names.extend([r"C:\absolute.txt", "C:/absolute.txt", r"\\server\share\file.txt"]);
+	}
+	let mut entries: Vec<(&str, &[u8])> = bad_names.iter().map(|name| (*name, b"bad".as_slice())).collect();
+	entries.push(("ok.txt", b"ok".as_slice()));
+	let out = temp_out("absolute-paths");
+	let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(build_gma_from(&entries))).unwrap();
+	assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok");
+	for index in 0..bad_names.len() {
+		assert_eq!(
+			std::fs::read(out.join("badnames").join(format!("{index}.unk"))).unwrap(),
+			b"bad",
+			"entry {index}"
+		);
+	}
+	assert_eq!((summary.entries, summary.bad_names), (entries.len(), bad_names.len() as u64));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn current_dir_components_are_normalized() {
+	let gma = build_gma_from(&[("./a.txt", b"hello"), ("sub/./b.txt", b"world")]);
+	let out = temp_out("dot-components");
+	let summary = extract_gma(&test_conf(&out, 2), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello");
+	assert_eq!(std::fs::read(out.join("sub/b.txt")).unwrap(), b"world");
+	assert_eq!((summary.entries, summary.bad_names, summary.crc_checked), (2, 0, 0));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_case_insensitive_duplicate_goes_to_badnames() {
+	let gma = build_gma_from(&[("a.txt", b"first"), ("A.TXT", b"second"), ("ok.txt", b"ok")]);
+	let out = temp_out("windows-case-duplicate");
+	let summary = extract_gma(&test_conf(&out, 2), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"first");
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"second");
+	assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok");
+	assert_eq!((summary.entries, summary.bad_names), (3, 1));
+	let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -817,6 +987,19 @@ fn addon_json_strips_utf8_bom_before_parsing() {
 }
 
 #[test]
+fn invalid_addon_json_still_extracts_as_stub() {
+	let gma = build_gma_with_meta("Bad Metadata", b"not json", &[("a.txt", b"hello", 0)]);
+	let out = temp_out("addon-invalid-json");
+	let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello");
+	assert_eq!((summary.entries, summary.bad_names), (1, 0));
+	let json = std::fs::read_to_string(out.join("addon.json")).unwrap();
+	assert!(json.contains("\"title\": \"Bad Metadata\""), "unexpected addon.json: {json}");
+	assert!(json.contains("\"description\": \"not json\""), "unexpected addon.json: {json}");
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
 fn addon_json_preserves_large_integers() {
 	let digits = "1234567890123456789012345678901234567890";
 	let addon = format!("{{\"big\":{digits}}}");
@@ -1113,4 +1296,118 @@ fn stdin_parallel_respects_memory_cap_and_inline_streams() {
 		assert_eq!(std::fs::read(out.join(name)).unwrap(), data, "{name}");
 	}
 	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn preexisting_target_file_redirects_to_badnames() {
+	let out = temp_out("preexisting-target");
+	std::fs::create_dir_all(&out).unwrap();
+	std::fs::write(out.join("a.txt"), b"old").unwrap();
+	let gma = build_gma_from(&[("a.txt", b"new"), ("ok.txt", b"ok")]);
+	let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"old");
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"new");
+	assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok");
+	assert_eq!((summary.entries, summary.bad_names), (2, 1));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn input_gma_is_not_overwritten_by_matching_entry_name() {
+	let root = temp_out("input-overwrite");
+	std::fs::create_dir_all(&root).unwrap();
+	let input = root.join("addon.gma");
+	let original = build_gma_from(&[("addon.gma", b"replacement")]);
+	std::fs::write(&input, &original).unwrap();
+	let summary = extract_gma_file(&test_conf(&root, 1), &input).unwrap();
+	assert_eq!(std::fs::read(&input).unwrap(), original);
+	assert_eq!(std::fs::read(root.join("badnames/0.unk")).unwrap(), b"replacement");
+	assert_eq!(summary.bad_names, 1);
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn input_gma_named_addon_json_is_not_overwritten() {
+	let root = temp_out("input-addon-json");
+	std::fs::create_dir_all(&root).unwrap();
+	let input = root.join("addon.json");
+	let original = build_gma_from(&[("a.txt", b"hello")]);
+	std::fs::write(&input, &original).unwrap();
+	let err = extract_gma_file(&test_conf(&root, 1), &input).unwrap_err();
+	assert!(format!("{err}").contains("input GMA"), "unexpected error: {err}");
+	assert_eq!(std::fs::read(&input).unwrap(), original);
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn output_directory_links_are_not_followed() {
+	let root = temp_out("output-links");
+	let out = root.join("out");
+	let outside = root.join("outside");
+	std::fs::create_dir_all(&out).unwrap();
+	std::fs::create_dir_all(&outside).unwrap();
+	let link = out.join("escape");
+	#[cfg(windows)]
+	{
+		let status = std::process::Command::new("cmd")
+			.args(["/C", "mklink", "/J"])
+			.arg(&link)
+			.arg(&outside)
+			.status()
+			.unwrap();
+		assert!(status.success(), "could not create junction");
+	}
+	#[cfg(unix)]
+	{
+		std::os::unix::fs::symlink(&outside, &link).unwrap();
+	}
+	let gma = build_gma_from(&[("escape/pwn.txt", b"owned"), ("ok.txt", b"ok")]);
+	let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	assert!(!outside.join("pwn.txt").exists(), "entry escaped through directory link");
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"owned");
+	assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok");
+	assert_eq!((summary.entries, summary.bad_names), (2, 1));
+	#[cfg(windows)]
+	let _ = std::fs::remove_dir(&link);
+	#[cfg(unix)]
+	let _ = std::fs::remove_file(&link);
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn limited_pretty_addon_json_falls_back_to_compact() {
+	let depth = 255;
+	let mut addon = b"{\"a\":".to_vec();
+	addon.extend(vec![b'['; depth]);
+	for _ in 0..2000 {
+		addon.extend_from_slice(b"0,");
+	}
+	addon.push(b'0');
+	addon.extend(vec![b']'; depth]);
+	addon.push(b'}');
+	let gma = build_gma_with_meta("Test Addon", &addon, &[]);
+	let out = temp_out("addon-json-compact");
+	extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	let bytes = std::fs::read(out.join("addon.json")).unwrap();
+	assert!(bytes.len() < 64 * 1024, "addon.json expanded to {} bytes", bytes.len());
+	let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+	deserializer.disable_recursion_limit();
+	let parsed = serde_json::Value::deserialize(&mut deserializer).unwrap();
+	deserializer.end().unwrap();
+	assert_eq!(parsed["title"], "Test Addon");
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn huge_declared_entry_at_isize_max_with_max_memory_cap_does_not_panic() {
+	let mut gma = build_gma_from(&[("big/cut.bin", b"x")]);
+	let index_size_offset = 4 + 1 + 16 + 1 + "Test Addon\0".len() + "{}\0".len() + "author\0".len() + 4 + 4 + "big/cut.bin\0".len();
+	gma[index_size_offset..index_size_offset + 8].copy_from_slice(&(isize::MAX as u64).to_le_bytes());
+	let out = temp_out("isize-max");
+	let conf = ExtractGmaConfig {
+		max_io_memory_usage: NonZeroUsize::new(usize::MAX).unwrap(),
+		..test_conf(&out, 4)
+	};
+	let err = extract_gma(&conf, &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
 }

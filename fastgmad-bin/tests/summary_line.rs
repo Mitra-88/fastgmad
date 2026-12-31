@@ -324,6 +324,58 @@ fn dot_gma_extracts_with_explicit_output() {
 }
 
 #[test]
+fn default_output_path_extracts_next_to_input() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-default-out", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	std::fs::write(dir.join("addon.gma"), gma(HELLO_CRC)).unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.current_dir(&dir)
+		.args(["extract", "-file", "addon.gma"])
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+	assert!(String::from_utf8_lossy(&output.stdout).contains("\"entries\":1"));
+	assert_eq!(std::fs::read(dir.join("addon/lua/a.lua")).unwrap(), b"hello");
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn option_token_after_out_is_rejected() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-option-value", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	std::fs::write(dir.join("addon.gma"), gma(HELLO_CRC)).unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.current_dir(&dir)
+		.args(["extract", "-out", "--strict", "-file", "addon.gma"])
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(2));
+	assert!(output.stdout.is_empty());
+	assert!(String::from_utf8(output.stderr).unwrap().contains("Expected a value after -out"));
+	assert!(!dir.join("--strict").exists());
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn line_separator_in_valid_entry_name_stays_in_one_error_line() {
+	let run = run_case(
+		"unicode-line-separator",
+		&gma_entry("a\u{2028}b.txt", b"hello", HELLO_CRC ^ 1),
+		&["--strict"],
+	);
+	assert_eq!(run.code, 1);
+	let error_lines: Vec<&str> = run.stderr.lines().filter(|line| line.starts_with('E')).collect();
+	assert_eq!(error_lines.len(), 1, "unexpected error lines: {error_lines:?}");
+	assert!(error_lines[0].contains("CRC mismatch"), "unexpected error line: {:?}", error_lines[0]);
+	assert!(error_lines[0].contains("a\\u{2028}b.txt"), "unexpected error line: {:?}", error_lines[0]);
+	let _ = std::fs::remove_dir_all(&run.dir);
+}
+
+#[test]
 fn conflicting_file_and_stdin_exits_two() {
 	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-input-conflict", std::process::id()));
 	let _ = std::fs::remove_dir_all(&dir);

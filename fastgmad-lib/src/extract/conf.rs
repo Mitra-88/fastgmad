@@ -61,6 +61,14 @@ impl Default for ExtractGmaConfig {
 }
 
 #[cfg(feature = "binary")]
+fn is_option_token(arg: &std::ffi::OsStr) -> bool {
+	matches!(
+		arg.to_str(),
+		Some("-out" | "-file" | "-stdin" | "--strict" | "-max-io-threads" | "-max-io-memory-usage" | "-h" | "--help" | "-V" | "--version")
+	)
+}
+
+#[cfg(feature = "binary")]
 impl ExtractGmaConfig {
 	pub fn from_args(mut args: impl Iterator<Item = OsString>) -> Result<(Self, ExtractGmadIn), PrintHelp> {
 		let mut config = Self::default();
@@ -82,11 +90,14 @@ impl ExtractGmaConfig {
 						.ok_or(PrintHelp(Some("Expected integer greater than zero for -max-io-memory-usage")))?;
 				}
 				"-out" => {
-					config.out = PathBuf::from(
-						args.next()
-							.filter(|p| !p.is_empty())
-							.ok_or(PrintHelp(Some("Expected a value after -out")))?,
-					);
+					let value = args
+						.next()
+						.filter(|p| !p.is_empty())
+						.ok_or(PrintHelp(Some("Expected a value after -out")))?;
+					if is_option_token(&value) {
+						return Err(PrintHelp(Some("Expected a value after -out")));
+					}
+					config.out = PathBuf::from(value);
 				}
 				"-stdin" => {
 					if input.is_some() {
@@ -99,12 +110,14 @@ impl ExtractGmaConfig {
 					if input.is_some() {
 						return Err(PrintHelp(Some("Specify only one of -file or -stdin")));
 					}
-					input = Some(ExtractGmadIn::File(
-						args.next()
-							.filter(|p| !p.is_empty())
-							.map(PathBuf::from)
-							.ok_or(PrintHelp(Some("Expected a value after -file")))?,
-					));
+					let value = args
+						.next()
+						.filter(|p| !p.is_empty())
+						.ok_or(PrintHelp(Some("Expected a value after -file")))?;
+					if is_option_token(&value) {
+						return Err(PrintHelp(Some("Expected a value after -file")));
+					}
+					input = Some(ExtractGmadIn::File(PathBuf::from(value)));
 				}
 				_ => return Err(PrintHelp(Some(leak(format!("Unknown argument '{arg}'"))))),
 			}
