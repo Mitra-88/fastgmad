@@ -60,6 +60,13 @@ fn main() {
 			}
 			std::process::exit(0);
 		}
+		Err(FastGmadBinError::ShowProtocol) => {
+			if let Err(err) = print_protocol() {
+				log::error!("Failed to write protocol: {err}\n");
+				std::process::exit(1);
+			}
+			std::process::exit(0);
+		}
 	}
 }
 
@@ -125,6 +132,16 @@ fn print_version() -> io::Result<()> {
 	let palette = Palette::for_terminal(stdout.is_terminal());
 	let mut out = stdout.lock();
 	emit_version(&mut out, palette)
+}
+
+fn print_protocol() -> io::Result<()> {
+	let mut out = io::stdout().lock();
+	emit_protocol(&mut out)
+}
+
+fn emit_protocol(out: &mut impl Write) -> io::Result<()> {
+	writeln!(out, "{{\"v\":1,\"report_v\":2,\"version\":\"{VERSION}\"}}")?;
+	out.flush()
 }
 
 fn emit_help(out: &mut impl Write, palette: Palette) -> io::Result<()> {
@@ -294,6 +311,7 @@ fn bin() -> Result<ExtractSummary, FastGmadBinError> {
 	match cmd.to_str() {
 		Some("-h") | Some("--help") => return Err(FastGmadBinError::ShowHelp),
 		Some("-V") | Some("--version") => return Err(FastGmadBinError::ShowVersion),
+		Some("--protocol") => return Err(FastGmadBinError::ShowProtocol),
 		_ => {}
 	}
 	let path = Path::new(&cmd);
@@ -343,6 +361,7 @@ enum FastGmadBinError {
 	PrintHelp(Option<&'static str>),
 	ShowHelp,
 	ShowVersion,
+	ShowProtocol,
 }
 
 impl From<FastGmadError> for FastGmadBinError {

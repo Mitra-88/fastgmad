@@ -4,11 +4,14 @@ Usage:
   fastgmad <file.gma>
   fastgmad extract -file <file.gma> [-out <dir>]
   fastgmad extract -stdin -out <dir>
+  fastgmad --protocol
 
 Options:
   -out <dir>                 Output folder (default: input without .gma)
+  --report <path>            Write per-entry JSON report after success
   -max-io-threads <n>        Worker threads (default: CPU-based)
   -max-io-memory-usage <n>   Stdin memory cap in bytes (default: 268435456)
   --strict                   Exit 1 on CRC mismatch
   -h, --help                 Show this help
   -V, --version              Show build details
+  --protocol                 Print report protocol handshake JSON

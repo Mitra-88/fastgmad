@@ -23,6 +23,8 @@ pub use conf::{ExtractGmadIn, PrintHelp, default_output_path};
 
 const COPY_CHUNK: u64 = 1 << 20;
 const SUMMARY_VERSION: u8 = 1;
+const REPORT_VERSION: u8 = 2;
+const REPORT_TOOL: &str = "fastgmad";
 const MAX_HEADER_STRING: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_NAME: usize = 64 * 1024;
 const MAX_ADDON_JSON_DEPTH: usize = 256;
@@ -48,6 +50,104 @@ impl ExtractSummary {
 	pub fn to_json(&self) -> String {
 		serde_json::to_string(self).expect("ExtractSummary is always serializable")
 	}
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CrcStatus {
+	Match,
+	Mismatch,
+	Unrecorded,
+	NotChecked,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryStatus {
+	Ok,
+	BadName,
+	WriteError,
+}
+
+#[derive(Clone, Copy)]
+struct EntryOutcome {
+	written: u64,
+	crc_actual: Option<u32>,
+	crc_status: CrcStatus,
+	status: EntryStatus,
+}
+
+impl Default for EntryOutcome {
+	fn default() -> Self {
+		Self {
+			written: 0,
+			crc_actual: None,
+			crc_status: CrcStatus::NotChecked,
+			status: EntryStatus::Ok,
+		}
+	}
+}
+
+impl EntryOutcome {
+	fn write_error() -> Self {
+		Self {
+			written: 0,
+			crc_actual: None,
+			crc_status: CrcStatus::NotChecked,
+			status: EntryStatus::WriteError,
+		}
+	}
+}
+
+struct EntryOutcomes {
+	outcomes: Mutex<Vec<EntryOutcome>>,
+}
+
+impl EntryOutcomes {
+	fn new(count: usize) -> Self {
+		Self {
+			outcomes: Mutex::new(vec![EntryOutcome::default(); count]),
+		}
+	}
+
+	fn set(&self, index: usize, outcome: EntryOutcome) {
+		if let Some(slot) = self.outcomes.lock().unwrap().get_mut(index) {
+			*slot = outcome;
+		}
+	}
+
+	fn all(&self) -> Vec<EntryOutcome> {
+		self.outcomes.lock().unwrap().clone()
+	}
+}
+
+#[derive(Serialize)]
+struct ExtractionReport {
+	v: u8,
+	tool: &'static str,
+	entries: Vec<ReportEntry>,
+	summary: ReportSummary,
+}
+
+#[derive(Serialize)]
+struct ReportEntry {
+	index: usize,
+	path: String,
+	output: String,
+	declared_size: u64,
+	written: u64,
+	crc_expected: Option<u32>,
+	crc_actual: Option<u32>,
+	crc_status: CrcStatus,
+	status: EntryStatus,
+}
+
+#[derive(Serialize)]
+struct ReportSummary {
+	entries: usize,
+	bad_names: u64,
+	crc_checked: usize,
+	crc_mismatch: usize,
 }
 
 #[derive(Default)]
@@ -360,6 +460,7 @@ fn read_index(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<(Vec<GmaE
 	let mut offset = 0u64;
 	let mut bad_names = 0u64;
 	let mut seen = SeenPaths::default();
+	let badnames_root = conf.out.join(BADNAMES_DIR);
 
 	loop {
 		let file_id = map_io(read_u32_le(r), "reading file index")?;
@@ -376,8 +477,12 @@ fn read_index(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<(Vec<GmaE
 		let entry_offset = offset;
 		offset = offset.checked_add(size).ok_or_else(|| gma_err("file index is too large"))?;
 
+		let path = entry_path(&conf.out, &name, &mut bad_names, &mut seen);
+		let bad_name = path.parent() == Some(badnames_root.as_path());
 		entries.push(GmaEntry {
-			path: entry_path(&conf.out, &name, &mut bad_names, &mut seen),
+			path,
+			original_path: String::from_utf8_lossy(&name).into_owned(),
+			bad_name,
 			offset: entry_offset,
 			size,
 			crc,
@@ -401,6 +506,7 @@ fn redirect_existing_targets(out: &Path, entries: &mut [GmaEntry], bad_names: &m
 			let original = entry.path.clone();
 			let index = *bad_names;
 			entry.path = badnames_root.join(format!("{index}.unk"));
+			entry.bad_name = true;
 			log::warn!("Entry \"{}\" already exists, writing to {BADNAMES_DIR}/{index}.unk", original.display());
 			*bad_names += 1;
 		}
@@ -714,6 +820,7 @@ fn create_output_dirs(entries: &mut [GmaEntry], out: &Path, bad_names: &mut u64)
 				entry.path.display()
 			);
 			entry.path = path;
+			entry.bad_name = true;
 			*bad_names += 1;
 			badnames_needed = true;
 		}
@@ -736,9 +843,120 @@ fn create_output_dirs(entries: &mut [GmaEntry], out: &Path, bad_names: &mut u64)
 
 struct GmaEntry {
 	path: PathBuf,
+	original_path: String,
+	bad_name: bool,
 	offset: u64,
 	size: u64,
 	crc: u32,
+}
+
+fn entry_status(entry: &GmaEntry) -> EntryStatus {
+	if entry.bad_name { EntryStatus::BadName } else { EntryStatus::Ok }
+}
+
+fn record_written_entry(outcomes: &EntryOutcomes, index: usize, entry: &GmaEntry, actual: u32, crc_status: CrcStatus) {
+	outcomes.set(
+		index,
+		EntryOutcome {
+			written: entry.size,
+			crc_actual: Some(actual),
+			crc_status,
+			status: entry_status(entry),
+		},
+	);
+}
+
+fn relative_output_path(out: &Path, path: &Path) -> String {
+	let relative = path.strip_prefix(out).unwrap_or(path);
+	let mut parts = Vec::new();
+	for component in relative.components() {
+		match component {
+			Component::CurDir => {}
+			other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+		}
+	}
+	parts.join("/")
+}
+
+fn build_report(entries: &[GmaEntry], outcomes: &EntryOutcomes, summary: &ExtractSummary, out: &Path) -> ExtractionReport {
+	let outcomes = outcomes.all();
+	let report_entries = entries
+		.iter()
+		.enumerate()
+		.map(|(index, entry)| {
+			let outcome = outcomes.get(index).copied().unwrap_or_default();
+			ReportEntry {
+				index,
+				path: entry.original_path.clone(),
+				output: relative_output_path(out, &entry.path),
+				declared_size: entry.size,
+				written: outcome.written,
+				crc_expected: (entry.crc != 0).then_some(entry.crc),
+				crc_actual: outcome.crc_actual,
+				crc_status: outcome.crc_status,
+				status: outcome.status,
+			}
+		})
+		.collect();
+	ExtractionReport {
+		v: REPORT_VERSION,
+		tool: REPORT_TOOL,
+		entries: report_entries,
+		summary: ReportSummary {
+			entries: summary.entries,
+			bad_names: summary.bad_names,
+			crc_checked: summary.crc_checked,
+			crc_mismatch: summary.crc_mismatch,
+		},
+	}
+}
+
+fn report_temp_path(path: &Path) -> Result<PathBuf, FastGmadError> {
+	let file_name = path.file_name().ok_or_else(|| {
+		FastGmadError::io(
+			std::io::Error::new(std::io::ErrorKind::InvalidInput, "report path has no file name"),
+			"writing extraction report",
+			Some(path),
+		)
+	})?;
+	let mut temp_name = std::ffi::OsString::from(".");
+	temp_name.push(file_name);
+	temp_name.push(format!(".{}.tmp", std::process::id()));
+	let parent = path.parent().unwrap_or_else(|| Path::new(""));
+	Ok(parent.join(temp_name))
+}
+
+fn write_report(path: &Path, report: &ExtractionReport) -> Result<(), FastGmadError> {
+	let json = serde_json::to_vec(report).map_err(|e| FastGmadError::io(std::io::Error::from(e), "serializing extraction report", None))?;
+	let temp_path = report_temp_path(path)?;
+	let result = (|| -> std::io::Result<()> {
+		let mut file = File::create(&temp_path)?;
+		file.write_all(&json)?;
+		file.flush()?;
+		drop(file);
+		std::fs::rename(&temp_path, path)
+	})();
+	if let Err(error) = result {
+		let _ = std::fs::remove_file(&temp_path);
+		return Err(FastGmadError::io(error, "writing extraction report", Some(path)));
+	}
+	Ok(())
+}
+
+fn finish_extraction(
+	conf: &ExtractGmaConfig,
+	entries: &[GmaEntry],
+	bad_names: u64,
+	tally: &CrcTally,
+	outcomes: &EntryOutcomes,
+) -> Result<ExtractSummary, FastGmadError> {
+	log::info!("Extracted {} entries ({})", entries.len(), human_bytes(total_size(entries)));
+	let summary = summary(conf, entries.len(), bad_names, tally)?;
+	if let Some(report_path) = &conf.report {
+		let report = build_report(entries, outcomes, &summary, &conf.out);
+		write_report(report_path, &report)?;
+	}
+	Ok(summary)
 }
 
 pub fn extract_gma(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<ExtractSummary, FastGmadError> {
@@ -755,14 +973,14 @@ pub fn extract_gma(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<Extr
 	create_output_dirs(&mut entries, &conf.out, &mut bad_names)?;
 
 	let tally = CrcTally::default();
+	let outcomes = EntryOutcomes::new(entries.len());
 	if conf.max_io_threads.get() == 1 {
-		write_entries_sequential(r, &entries, &tally)?;
+		write_entries_sequential(r, &entries, &tally, &outcomes)?;
 	} else {
-		write_entries_parallel(conf, r, &entries, &tally)?;
+		write_entries_parallel(conf, r, &entries, &tally, &outcomes)?;
 	}
 
-	log::info!("Extracted {} entries ({})", entries.len(), human_bytes(total_size(&entries)));
-	summary(conf, entries.len(), bad_names, &tally)
+	finish_extraction(conf, &entries, bad_names, &tally, &outcomes)
 }
 
 fn total_size(entries: &[GmaEntry]) -> u64 {
@@ -802,34 +1020,35 @@ pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractS
 	redirect_existing_targets(&conf.out, &mut entries, &mut bad_names);
 	create_output_dirs(&mut entries, &conf.out, &mut bad_names)?;
 	let tally = CrcTally::default();
+	let outcomes = EntryOutcomes::new(entries.len());
 	if conf.max_io_threads.get() == 1 || entries.len() <= 1 {
 		profiling::scope!("write_entries_single_thread");
 		let file = r.into_inner();
 		let failed_writes = AtomicUsize::new(0);
 		let mut scratch = Vec::new();
 		for (index, entry) in entries.iter().enumerate() {
-			write_entry_at(&file, entry, &mut scratch, &failed_writes, &tally, index)?;
+			write_entry_at(&file, entry, &mut scratch, &failed_writes, &tally, &outcomes, index)?;
 		}
 		finish_failed_writes(failed_writes.load(Ordering::Relaxed))?;
 	} else {
 		drop(r);
-		extract_entries_parallel(conf, path, &entries, &tally)?;
+		extract_entries_parallel(conf, path, &entries, &tally, &outcomes)?;
 	}
 
-	log::info!("Extracted {} entries ({})", entries.len(), human_bytes(total_size(&entries)));
-	summary(conf, entries.len(), bad_names, &tally)
+	finish_extraction(conf, &entries, bad_names, &tally, &outcomes)
 }
 
-fn write_entries_sequential(r: &mut impl BufRead, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
+fn write_entries_sequential(r: &mut impl BufRead, entries: &[GmaEntry], tally: &CrcTally, outcomes: &EntryOutcomes) -> Result<(), FastGmadError> {
 	profiling::scope!("write_entries_sequential");
 	let mut failed_writes = 0usize;
 	let mut scratch = Vec::new();
 	for (index, entry) in entries.iter().enumerate() {
-		write_entry_streaming(r, entry, index, &mut scratch, &mut failed_writes, tally)?;
+		write_entry_streaming(r, entry, index, &mut scratch, &mut failed_writes, tally, outcomes)?;
 	}
 	finish_failed_writes(failed_writes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_entry_streaming(
 	r: &mut impl BufRead,
 	entry: &GmaEntry,
@@ -837,6 +1056,7 @@ fn write_entry_streaming(
 	scratch: &mut Vec<u8>,
 	failed_writes: &mut usize,
 	tally: &CrcTally,
+	outcomes: &EntryOutcomes,
 ) -> Result<(), FastGmadError> {
 	profiling::scope!("write_entry_streaming");
 	let path = entry.path.as_path();
@@ -847,6 +1067,7 @@ fn write_entry_streaming(
 		Err(e) => {
 			log::warn!("Failed to create \"{}\": {}", path.display(), e);
 			*failed_writes += 1;
+			outcomes.set(index, EntryOutcome::write_error());
 			r.skip(size).map_err(|e| entry_truncated(e, path))?;
 			return Ok(());
 		}
@@ -912,6 +1133,7 @@ fn write_entry_streaming(
 		if let Err(e) = write_res {
 			log::warn!("Failed to write \"{}\": {}", path.display(), e);
 			*failed_writes += 1;
+			outcomes.set(index, EntryOutcome::write_error());
 			r.skip(remaining).map_err(|e| entry_truncated(e, path))?;
 			return Ok(());
 		}
@@ -920,9 +1142,12 @@ fn write_entry_streaming(
 	if let Err(e) = file.flush() {
 		log::warn!("Failed to write \"{}\": {}", path.display(), e);
 		*failed_writes += 1;
+		outcomes.set(index, EntryOutcome::write_error());
 		return Ok(());
 	}
-	verify_crc(path, crc, hasher.finalize(), tally, index);
+	let actual = hasher.finalize();
+	let crc_status = verify_crc(path, crc, actual, tally, index);
+	record_written_entry(outcomes, index, entry, actual, crc_status);
 	Ok(())
 }
 
@@ -941,7 +1166,13 @@ fn try_allocate_queued_buffer(size: u64) -> Option<Vec<u8>> {
 	Some(buf)
 }
 
-fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
+fn write_entries_parallel(
+	conf: &ExtractGmaConfig,
+	r: &mut impl BufRead,
+	entries: &[GmaEntry],
+	tally: &CrcTally,
+	outcomes: &EntryOutcomes,
+) -> Result<(), FastGmadError> {
 	profiling::scope!("write_entries_parallel");
 	struct State {
 		queue: VecDeque<(usize, Vec<u8>)>,
@@ -1013,7 +1244,11 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 						};
 						if res.is_ok() {
 							profiling::scope!("stdin_verify_crc");
-							verify_crc(path, entry.crc, crc32fast::hash(&buf), tally, index);
+							let actual = crc32fast::hash(&buf);
+							let crc_status = verify_crc(path, entry.crc, actual, tally, index);
+							record_written_entry(outcomes, index, entry, actual, crc_status);
+						} else {
+							outcomes.set(index, EntryOutcome::write_error());
 						}
 						drop(buf);
 						let mut s = state.lock().unwrap();
@@ -1033,7 +1268,7 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 
 		for (index, entry) in entries.iter().enumerate() {
 			let Some(cost) = queue_cost(entry).filter(|cost| *cost <= cap) else {
-				write_entry_streaming(r, entry, index, &mut scratch, &mut inline_failed_writes, tally)?;
+				write_entry_streaming(r, entry, index, &mut scratch, &mut inline_failed_writes, tally, outcomes)?;
 				continue;
 			};
 
@@ -1054,7 +1289,7 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 						s.mem_used = s.mem_used.saturating_sub(cost);
 					}
 					mem_cv.notify_one();
-					write_entry_streaming(r, entry, index, &mut scratch, &mut inline_failed_writes, tally)?;
+					write_entry_streaming(r, entry, index, &mut scratch, &mut inline_failed_writes, tally, outcomes)?;
 					continue;
 				}
 			};
@@ -1082,7 +1317,13 @@ fn write_entries_parallel(conf: &ExtractGmaConfig, r: &mut impl BufRead, entries
 	finish_failed_writes(s.failed_writes)
 }
 
-fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &[GmaEntry], tally: &CrcTally) -> Result<(), FastGmadError> {
+fn extract_entries_parallel(
+	conf: &ExtractGmaConfig,
+	gma_path: &Path,
+	entries: &[GmaEntry],
+	tally: &CrcTally,
+	outcomes: &EntryOutcomes,
+) -> Result<(), FastGmadError> {
 	profiling::scope!("extract_entries_parallel");
 	let worker_count = conf.max_io_threads.get().min(MAX_IO_THREADS).min(entries.len());
 	if worker_count == 0 {
@@ -1120,7 +1361,7 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 						let Some(entry) = entries.get(index) else {
 							return;
 						};
-						if let Err(e) = write_entry_at(&file, entry, &mut scratch, &failed_writes, tally, index) {
+						if let Err(e) = write_entry_at(&file, entry, &mut scratch, &failed_writes, tally, outcomes, index) {
 							let mut slot = read_error.lock().unwrap();
 							if slot.as_ref().is_none_or(|(existing, _)| index < *existing) {
 								*slot = Some((index, e));
@@ -1165,17 +1406,20 @@ fn write_entry_at(
 	scratch: &mut Vec<u8>,
 	failed_writes: &AtomicUsize,
 	tally: &CrcTally,
+	outcomes: &EntryOutcomes,
 	index: usize,
 ) -> Result<(), FastGmadError> {
-	write_entry_at_with(file, entry, scratch, failed_writes, tally, index, open_output_file)
+	write_entry_at_with(file, entry, scratch, failed_writes, tally, outcomes, index, open_output_file)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_entry_at_with<W: Write>(
 	file: &File,
 	entry: &GmaEntry,
 	scratch: &mut Vec<u8>,
 	failed_writes: &AtomicUsize,
 	tally: &CrcTally,
+	outcomes: &EntryOutcomes,
 	index: usize,
 	create: impl FnOnce(&Path) -> std::io::Result<W>,
 ) -> Result<(), FastGmadError> {
@@ -1186,6 +1430,7 @@ fn write_entry_at_with<W: Write>(
 		Err(e) => {
 			log::warn!("Failed to create \"{}\": {}", path.display(), e);
 			failed_writes.fetch_add(1, Ordering::Relaxed);
+			outcomes.set(index, EntryOutcome::write_error());
 			validate_entry_range(file, path, entry.offset, entry.size, scratch)?;
 			return Ok(());
 		}
@@ -1205,22 +1450,25 @@ fn write_entry_at_with<W: Write>(
 		if let Err(e) = out.write_all(&scratch[..chunk]) {
 			log::warn!("Failed to write \"{}\": {}", path.display(), e);
 			failed_writes.fetch_add(1, Ordering::Relaxed);
+			outcomes.set(index, EntryOutcome::write_error());
 			validate_entry_range(file, path, position, remaining, scratch)?;
 			return Ok(());
 		}
 		hasher.update(&scratch[..chunk]);
 	}
-	verify_crc(path, entry.crc, hasher.finalize(), tally, index);
+	let actual = hasher.finalize();
+	let crc_status = verify_crc(path, entry.crc, actual, tally, index);
+	record_written_entry(outcomes, index, entry, actual, crc_status);
 	Ok(())
 }
 
-fn verify_crc(path: &Path, expected: u32, actual: u32, tally: &CrcTally, index: usize) {
+fn verify_crc(path: &Path, expected: u32, actual: u32, tally: &CrcTally, index: usize) -> CrcStatus {
 	if expected == 0 {
-		return;
+		return CrcStatus::Unrecorded;
 	}
 	tally.checked.fetch_add(1, Ordering::Relaxed);
 	if actual == expected {
-		return;
+		return CrcStatus::Match;
 	}
 	tally.mismatched.fetch_add(1, Ordering::Relaxed);
 	{
@@ -1234,6 +1482,7 @@ fn verify_crc(path: &Path, expected: u32, actual: u32, tally: &CrcTally, index: 
 		}
 	}
 	log::warn!("CRC mismatch for \"{}\": stored {expected:08x}, computed {actual:08x}", path.display());
+	CrcStatus::Mismatch
 }
 
 fn summary(conf: &ExtractGmaConfig, entries: usize, bad_names: u64, tally: &CrcTally) -> Result<ExtractSummary, FastGmadError> {
@@ -1422,6 +1671,8 @@ mod tests {
 		let (source_path, source) = source_file("pos-write-ok", b"data");
 		let entry = GmaEntry {
 			path: out.join("out.txt"),
+			original_path: String::new(),
+			bad_name: false,
 			offset: 0,
 			size: 4,
 			crc: 0x1234_5678,
@@ -1429,8 +1680,9 @@ mod tests {
 		let mut scratch = Vec::new();
 		let failed = AtomicUsize::new(0);
 		let tally = CrcTally::default();
+		let outcomes = EntryOutcomes::new(1);
 
-		write_entry_at_with(&source, &entry, &mut scratch, &failed, &tally, 0, |_| {
+		write_entry_at_with(&source, &entry, &mut scratch, &failed, &tally, &outcomes, 0, |_| {
 			Ok::<_, std::io::Error>(FailingWriter)
 		})
 		.unwrap();
@@ -1452,6 +1704,8 @@ mod tests {
 		let (source_path, source) = source_file("pos-write-truncated", &source_bytes);
 		let entry = GmaEntry {
 			path: out.join("cut.bin"),
+			original_path: String::new(),
+			bad_name: false,
 			offset: 0,
 			size: COPY_CHUNK + 100,
 			crc: 0x1234_5678,
@@ -1459,8 +1713,9 @@ mod tests {
 		let mut scratch = Vec::new();
 		let failed = AtomicUsize::new(0);
 		let tally = CrcTally::default();
+		let outcomes = EntryOutcomes::new(1);
 
-		let err = write_entry_at_with(&source, &entry, &mut scratch, &failed, &tally, 0, |_| {
+		let err = write_entry_at_with(&source, &entry, &mut scratch, &failed, &tally, &outcomes, 0, |_| {
 			Ok::<_, std::io::Error>(FailingWriter)
 		})
 		.unwrap_err();

@@ -5,6 +5,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 #[derive(Debug)]
 pub struct ExtractGmaConfig {
 	pub out: PathBuf,
+	pub report: Option<PathBuf>,
 	pub max_io_threads: NonZeroUsize,
 	pub max_io_memory_usage: NonZeroUsize,
 	pub strict: bool,
@@ -53,6 +54,7 @@ impl Default for ExtractGmaConfig {
 	fn default() -> Self {
 		Self {
 			out: PathBuf::new(),
+			report: None,
 			max_io_threads: get_default_threads(),
 			max_io_memory_usage: DEFAULT_MEMORY,
 			strict: false,
@@ -64,7 +66,9 @@ impl Default for ExtractGmaConfig {
 fn is_option_token(arg: &std::ffi::OsStr) -> bool {
 	matches!(
 		arg.to_str(),
-		Some("-out" | "-file" | "-stdin" | "--strict" | "-max-io-threads" | "-max-io-memory-usage" | "-h" | "--help" | "-V" | "--version")
+		Some(
+			"-out" | "-file" | "-stdin" | "--strict" | "--report" | "-max-io-threads" | "-max-io-memory-usage" | "-h" | "--help" | "-V" | "--version"
+		)
 	)
 }
 
@@ -106,6 +110,16 @@ impl ExtractGmaConfig {
 					input = Some(ExtractGmadIn::Stdin);
 				}
 				"--strict" => config.strict = true,
+				"--report" => {
+					let value = args
+						.next()
+						.filter(|p| !p.is_empty())
+						.ok_or(PrintHelp(Some("Expected a value after --report")))?;
+					if is_option_token(&value) {
+						return Err(PrintHelp(Some("Expected a value after --report")));
+					}
+					config.report = Some(PathBuf::from(value));
+				}
 				"-file" => {
 					if input.is_some() {
 						return Err(PrintHelp(Some("Specify only one of -file or -stdin")));

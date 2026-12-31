@@ -400,3 +400,158 @@ fn conflicting_file_and_stdin_exits_two() {
 	}
 	let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn protocol_prints_handshake_json() {
+	let expected = format!("{{\"v\":1,\"report_v\":2,\"version\":\"{}\"}}\n", env!("CARGO_PKG_VERSION"));
+	for extra in [vec![], vec!["junk"]] {
+		let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+			.arg("--protocol")
+			.args(&extra)
+			.stdin(Stdio::null())
+			.output()
+			.unwrap();
+		assert_eq!(output.status.code(), Some(0), "extra {extra:?}");
+		assert!(output.stderr.is_empty(), "extra {extra:?}");
+		assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "extra {extra:?}");
+	}
+}
+
+#[test]
+fn extract_report_writes_schema_v2_and_keeps_summary_line() {
+	let tag = "report-ok";
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-{tag}", std::process::id()));
+	let report_path = dir.join("report.json");
+	let run = run_case(tag, &gma(HELLO_CRC), &["--report", report_path.to_str().unwrap()]);
+	assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+	assert_eq!(
+		run.stdout,
+		"{\"v\":1,\"entries\":1,\"bad_names\":0,\"crc_checked\":1,\"crc_mismatch\":0}\n"
+	);
+	let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+	assert_eq!(report["v"], 2);
+	assert_eq!(report["tool"], "fastgmad");
+	let entries = report["entries"].as_array().unwrap();
+	assert_eq!(entries.len(), 1);
+	assert_eq!(entries[0]["index"], 0);
+	assert_eq!(entries[0]["path"], "lua/a.lua");
+	assert_eq!(entries[0]["output"], "lua/a.lua");
+	assert_eq!(entries[0]["declared_size"], 5);
+	assert_eq!(entries[0]["written"], 5);
+	assert_eq!(entries[0]["crc_expected"], HELLO_CRC);
+	assert_eq!(entries[0]["crc_actual"], HELLO_CRC);
+	assert_eq!(entries[0]["crc_status"], "match");
+	assert_eq!(entries[0]["status"], "ok");
+	assert_eq!(report["summary"]["entries"], 1);
+	assert_eq!(report["summary"]["bad_names"], 0);
+	assert_eq!(report["summary"]["crc_checked"], 1);
+	assert_eq!(report["summary"]["crc_mismatch"], 0);
+	let _ = std::fs::remove_dir_all(&run.dir);
+}
+
+#[test]
+fn extract_report_write_failure_exits_one_without_summary() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-report-fail", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let gma_path = dir.join("addon.gma");
+	std::fs::write(&gma_path, gma(HELLO_CRC)).unwrap();
+	let report_path = dir.join("report.json");
+	std::fs::create_dir_all(&report_path).unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.args(["extract", "-file"])
+		.arg(&gma_path)
+		.arg("-out")
+		.arg(dir.join("out"))
+		.arg("--report")
+		.arg(&report_path)
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+	assert!(output.stdout.is_empty(), "stdout: {}", String::from_utf8_lossy(&output.stdout));
+	let stderr = String::from_utf8(output.stderr).unwrap();
+	assert!(stderr.contains("extraction report"), "unexpected stderr: {stderr}");
+	assert!(report_path.is_dir());
+	for entry in std::fs::read_dir(&dir).unwrap() {
+		let path = entry.unwrap().path();
+		assert_ne!(
+			path.extension().and_then(|ext| ext.to_str()),
+			Some("tmp"),
+			"leftover temp file: {}",
+			path.display()
+		);
+	}
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_extraction_writes_no_report() {
+	let tag = "report-fail-extract";
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-{tag}", std::process::id()));
+	let report_path = dir.join("report.json");
+	let mut bytes = gma(HELLO_CRC);
+	bytes.truncate(bytes.len() - 2);
+	let run = run_case(tag, &bytes, &["--report", report_path.to_str().unwrap()]);
+	assert_eq!(run.code, 1);
+	assert!(run.stdout.is_empty(), "stdout: {}", run.stdout);
+	assert!(!report_path.exists(), "failed extraction wrote report");
+	let _ = std::fs::remove_dir_all(&run.dir);
+}
+
+#[test]
+fn report_missing_value_exits_two_with_usage() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-report-missing", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	let gma_path = dir.join("addon.gma");
+	std::fs::write(&gma_path, gma(HELLO_CRC)).unwrap();
+	let gma_arg = gma_path.to_str().unwrap().to_string();
+	let out = dir.join("out");
+	let out_arg = out.to_str().unwrap().to_string();
+	for extra in [vec!["--report".to_string()], vec!["--report".to_string(), "--strict".to_string()]] {
+		let mut args = vec![
+			"extract".to_string(),
+			"-file".to_string(),
+			gma_arg.clone(),
+			"-out".to_string(),
+			out_arg.clone(),
+		];
+		args.extend(extra);
+		let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+			.args(&args)
+			.stdin(Stdio::null())
+			.output()
+			.unwrap();
+		assert_eq!(output.status.code(), Some(2), "args {args:?}");
+		assert!(output.stdout.is_empty(), "args {args:?}");
+		let stderr = String::from_utf8(output.stderr).unwrap();
+		assert!(stderr.contains("Expected a value after --report"), "unexpected stderr: {stderr}");
+		assert!(stderr.contains("Usage:"), "unexpected stderr: {stderr}");
+		assert!(!dir.join("--strict").exists());
+	}
+
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.arg(&gma_path)
+		.args(["--report", "report.json"])
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(2));
+	assert!(output.stdout.is_empty());
+	let stderr = String::from_utf8(output.stderr).unwrap();
+	assert!(stderr.contains("Unexpected argument"), "unexpected stderr: {stderr}");
+	assert!(!dir.join("report.json").exists());
+
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.args(["--report", "report.json"])
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(2));
+	assert!(output.stdout.is_empty());
+	let stderr = String::from_utf8(output.stderr).unwrap();
+	assert!(stderr.contains("Usage:"), "unexpected stderr: {stderr}");
+	assert!(!dir.join("report.json").exists());
+	let _ = std::fs::remove_dir_all(&dir);
+}

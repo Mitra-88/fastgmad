@@ -1411,3 +1411,226 @@ fn huge_declared_entry_at_isize_max_with_max_memory_cap_does_not_panic() {
 	let err = extract_gma(&conf, &mut Cursor::new(gma)).unwrap_err();
 	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
 }
+
+fn report_conf(out: &Path, threads: usize, report: &Path) -> ExtractGmaConfig {
+	ExtractGmaConfig {
+		report: Some(report.to_path_buf()),
+		..test_conf(out, threads)
+	}
+}
+
+fn read_report(path: &Path) -> serde_json::Value {
+	let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("reading report {}: {e}", path.display()));
+	serde_json::from_slice(&bytes).unwrap()
+}
+
+fn assert_report_keys(value: &serde_json::Value, keys: &[&str]) {
+	let object = value.as_object().unwrap();
+	assert_eq!(object.len(), keys.len(), "unexpected keys in {value}");
+	for key in keys {
+		assert!(object.contains_key(*key), "missing key {key} in {value}");
+	}
+}
+
+#[test]
+fn report_records_entries_across_engines_and_thread_counts() {
+	let good = crc32fast::hash(b"hello");
+	let gma = build_gma_with_crc(&[
+		("lua/ok.lua", b"hello", good),
+		("data/unrecorded.txt", b"abc", 0),
+		("../evil.txt", b"evil", 0),
+	]);
+	for (tag, use_file, threads) in [("stdin-1", false, 1), ("stdin-2", false, 2), ("file-1", true, 1), ("file-4", true, 4)] {
+		let root = temp_out(&format!("report-{tag}"));
+		std::fs::create_dir_all(&root).unwrap();
+		let out = root.join("out");
+		let report_path = root.join("report.json");
+		std::fs::write(&report_path, b"stale").unwrap();
+		let conf = report_conf(&out, threads, &report_path);
+		let summary = if use_file {
+			let gma_path = root.join("addon.gma");
+			std::fs::write(&gma_path, &gma).unwrap();
+			extract_gma_file(&conf, &gma_path).unwrap()
+		} else {
+			extract_gma(&conf, &mut Cursor::new(gma.clone())).unwrap()
+		};
+		assert_eq!(
+			(summary.entries, summary.bad_names, summary.crc_checked, summary.crc_mismatch),
+			(3, 1, 1, 0),
+			"case {tag}"
+		);
+
+		let report = read_report(&report_path);
+		assert_report_keys(&report, &["v", "tool", "entries", "summary"]);
+		assert_eq!(report["v"], 2, "case {tag}");
+		assert_eq!(report["tool"], "fastgmad", "case {tag}");
+		let entries = report["entries"].as_array().unwrap();
+		assert_eq!(entries.len(), 3, "case {tag}");
+
+		let ok_entry = &entries[0];
+		assert_report_keys(
+			ok_entry,
+			&[
+				"index",
+				"path",
+				"output",
+				"declared_size",
+				"written",
+				"crc_expected",
+				"crc_actual",
+				"crc_status",
+				"status",
+			],
+		);
+		assert_eq!(ok_entry["index"], 0, "case {tag}");
+		assert_eq!(ok_entry["path"], "lua/ok.lua", "case {tag}");
+		assert_eq!(ok_entry["output"], "lua/ok.lua", "case {tag}");
+		assert_eq!(ok_entry["declared_size"], 5, "case {tag}");
+		assert_eq!(ok_entry["written"], 5, "case {tag}");
+		assert_eq!(ok_entry["crc_expected"], good, "case {tag}");
+		assert_eq!(ok_entry["crc_actual"], good, "case {tag}");
+		assert_eq!(ok_entry["crc_status"], "match", "case {tag}");
+		assert_eq!(ok_entry["status"], "ok", "case {tag}");
+
+		let unrecorded = &entries[1];
+		assert_eq!(unrecorded["index"], 1, "case {tag}");
+		assert_eq!(unrecorded["path"], "data/unrecorded.txt", "case {tag}");
+		assert_eq!(unrecorded["output"], "data/unrecorded.txt", "case {tag}");
+		assert_eq!(unrecorded["declared_size"], 3, "case {tag}");
+		assert_eq!(unrecorded["written"], 3, "case {tag}");
+		assert!(unrecorded["crc_expected"].is_null(), "case {tag}: {unrecorded}");
+		assert_eq!(unrecorded["crc_actual"], crc32fast::hash(b"abc"), "case {tag}");
+		assert_eq!(unrecorded["crc_status"], "unrecorded", "case {tag}");
+		assert_eq!(unrecorded["status"], "ok", "case {tag}");
+
+		let bad_name = &entries[2];
+		assert_eq!(bad_name["index"], 2, "case {tag}");
+		assert_eq!(bad_name["path"], "../evil.txt", "case {tag}");
+		assert_eq!(bad_name["output"], "badnames/0.unk", "case {tag}");
+		assert_eq!(bad_name["declared_size"], 4, "case {tag}");
+		assert_eq!(bad_name["written"], 4, "case {tag}");
+		assert!(bad_name["crc_expected"].is_null(), "case {tag}: {bad_name}");
+		assert_eq!(bad_name["crc_actual"], crc32fast::hash(b"evil"), "case {tag}");
+		assert_eq!(bad_name["crc_status"], "unrecorded", "case {tag}");
+		assert_eq!(bad_name["status"], "bad_name", "case {tag}");
+
+		assert_report_keys(&report["summary"], &["entries", "bad_names", "crc_checked", "crc_mismatch"]);
+		assert_eq!(report["summary"]["entries"], 3, "case {tag}");
+		assert_eq!(report["summary"]["bad_names"], 1, "case {tag}");
+		assert_eq!(report["summary"]["crc_checked"], 1, "case {tag}");
+		assert_eq!(report["summary"]["crc_mismatch"], 0, "case {tag}");
+		let _ = std::fs::remove_dir_all(&root);
+	}
+}
+
+#[test]
+fn report_records_crc_mismatch_and_strict_failure_writes_no_report() {
+	let good = crc32fast::hash(b"hello");
+	let corrupted = build_gma_with_crc(&[("a/bad.txt", b"hello", good ^ 1)]);
+	for (tag, use_file, threads) in [("file", true, 1), ("stdin", false, 2)] {
+		let root = temp_out(&format!("report-mismatch-{tag}"));
+		std::fs::create_dir_all(&root).unwrap();
+		let out = root.join("out");
+		let report_path = root.join("report.json");
+		let conf = report_conf(&out, threads, &report_path);
+		let summary = if use_file {
+			let gma_path = root.join("addon.gma");
+			std::fs::write(&gma_path, &corrupted).unwrap();
+			extract_gma_file(&conf, &gma_path).unwrap()
+		} else {
+			extract_gma(&conf, &mut Cursor::new(corrupted.clone())).unwrap()
+		};
+		assert_eq!((summary.entries, summary.crc_checked, summary.crc_mismatch), (1, 1, 1), "case {tag}");
+		let report = read_report(&report_path);
+		let entry = &report["entries"][0];
+		assert_eq!(entry["crc_expected"], good ^ 1, "case {tag}");
+		assert_eq!(entry["crc_actual"], good, "case {tag}");
+		assert_eq!(entry["crc_status"], "mismatch", "case {tag}");
+		assert_eq!(entry["status"], "ok", "case {tag}");
+		assert_eq!(report["summary"]["crc_checked"], 1, "case {tag}");
+		assert_eq!(report["summary"]["crc_mismatch"], 1, "case {tag}");
+		let _ = std::fs::remove_dir_all(&root);
+
+		let strict_root = temp_out(&format!("report-strict-{tag}"));
+		std::fs::create_dir_all(&strict_root).unwrap();
+		let strict_out = strict_root.join("out");
+		let strict_report = strict_root.join("report.json");
+		let strict_conf = ExtractGmaConfig {
+			strict: true,
+			..report_conf(&strict_out, threads, &strict_report)
+		};
+		let err = if use_file {
+			let gma_path = strict_root.join("addon.gma");
+			std::fs::write(&gma_path, &corrupted).unwrap();
+			extract_gma_file(&strict_conf, &gma_path).unwrap_err()
+		} else {
+			extract_gma(&strict_conf, &mut Cursor::new(corrupted.clone())).unwrap_err()
+		};
+		assert!(format!("{err}").replace('\\', "/").contains("a/bad.txt"), "case {tag}: {err}");
+		assert!(!strict_report.exists(), "case {tag}: strict failure wrote a report");
+		let _ = std::fs::remove_dir_all(&strict_root);
+	}
+}
+
+#[test]
+fn failed_extraction_writes_no_report() {
+	let root = temp_out("report-truncated");
+	std::fs::create_dir_all(&root).unwrap();
+	let out = root.join("out");
+	let report_path = root.join("report.json");
+	let mut truncated = build_gma_from(&[("a/ok.txt", b"hello")]);
+	truncated.truncate(truncated.len() - 2);
+	let gma_path = root.join("addon.gma");
+	std::fs::write(&gma_path, &truncated).unwrap();
+	let err = extract_gma_file(&report_conf(&out, 1, &report_path), &gma_path).unwrap_err();
+	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
+	assert!(!report_path.exists(), "truncated extraction wrote a report");
+	let _ = std::fs::remove_dir_all(&root);
+
+	let root = temp_out("report-write-failure");
+	std::fs::create_dir_all(root.join("out/blocker/file.bin")).unwrap();
+	let report_path = root.join("report.json");
+	let out = root.join("out");
+	let gma = build_gma_from(&[("blocker/file.bin", b"BBBB"), ("after/ok.txt", b"good")]);
+	let err = extract_gma(&report_conf(&out, 1, &report_path), &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("failed to write"), "unexpected error: {err}");
+	assert!(!report_path.exists(), "failed write extraction wrote a report");
+	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn report_write_failures_return_error_and_clean_up_temp_files() {
+	let gma = build_gma_from(&[("a/ok.txt", b"hello")]);
+
+	let root = temp_out("report-missing-parent");
+	std::fs::create_dir_all(&root).unwrap();
+	let out = root.join("out");
+	let gma_path = root.join("addon.gma");
+	std::fs::write(&gma_path, &gma).unwrap();
+	let missing = root.join("missing").join("report.json");
+	let err = extract_gma_file(&report_conf(&out, 1, &missing), &gma_path).unwrap_err();
+	assert!(format!("{err}").contains("extraction report"), "unexpected error: {err}");
+	assert!(!missing.exists());
+	let _ = std::fs::remove_dir_all(&root);
+
+	let root = temp_out("report-dir-target");
+	std::fs::create_dir_all(&root).unwrap();
+	let out = root.join("out");
+	let gma_path = root.join("addon.gma");
+	std::fs::write(&gma_path, &gma).unwrap();
+	let report_dir = root.join("report.json");
+	std::fs::create_dir_all(&report_dir).unwrap();
+	let err = extract_gma_file(&report_conf(&out, 1, &report_dir), &gma_path).unwrap_err();
+	assert!(format!("{err}").contains("extraction report"), "unexpected error: {err}");
+	assert!(report_dir.is_dir());
+	for entry in std::fs::read_dir(&root).unwrap() {
+		let path = entry.unwrap().path();
+		assert_ne!(
+			path.extension().and_then(|ext| ext.to_str()),
+			Some("tmp"),
+			"leftover temp file: {}",
+			path.display()
+		);
+	}
+	let _ = std::fs::remove_dir_all(&root);
+}
