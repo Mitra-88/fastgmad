@@ -19,12 +19,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 jobs:
   changes:
-    if: github.repository == 'Mitra-88/fastgmad'
+    if: github.repository == 'Mitra-88/fastgmad' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
@@ -57,7 +57,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     needs: changes
-    if: github.repository == 'Mitra-88/fastgmad' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
+    if: github.repository == 'Mitra-88/fastgmad' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,7 +114,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     needs: changes
-    if: github.repository == 'Mitra-88/fastgmad' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
+    if: github.repository == 'Mitra-88/fastgmad' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -167,7 +167,7 @@ jobs:
     runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 30
     needs: changes
-    if: github.repository == 'Mitra-88/fastgmad' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
+    if: github.repository == 'Mitra-88/fastgmad' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
@@ -221,7 +221,7 @@ jobs:
     needs: [changes, windows-x64, linux-x64, macos-arm64]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-    if: github.repository == 'Mitra-88/fastgmad' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
+    if: github.repository == 'Mitra-88/fastgmad' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}

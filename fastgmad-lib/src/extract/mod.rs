@@ -3,6 +3,7 @@ use crate::{
 	error::{FastGmadError, FastGmadErrorKind},
 	util::{BufReadEx, ReadSkip},
 };
+use serde::Deserialize;
 use std::{
 	borrow::Cow,
 	collections::{HashMap, HashSet, VecDeque},
@@ -24,6 +25,7 @@ const COPY_CHUNK: u64 = 1 << 20;
 const SUMMARY_VERSION: u8 = 1;
 const MAX_HEADER_STRING: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_NAME: usize = 64 * 1024;
+const MAX_ADDON_JSON_DEPTH: usize = 256;
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_IO_THREADS: usize = 64;
 const QUEUE_ENTRY_OVERHEAD: usize = 128;
@@ -77,6 +79,17 @@ fn entry_truncated(e: std::io::Error, path: &Path) -> FastGmadError {
 	} else {
 		FastGmadError::io(e, "reading GMA entry data", Some(path))
 	}
+}
+
+fn validate_output_path(conf: &ExtractGmaConfig) -> Result<(), FastGmadError> {
+	if conf.out.as_os_str().is_empty() {
+		return Err(FastGmadError::io(
+			std::io::Error::new(std::io::ErrorKind::InvalidInput, "output path is empty"),
+			"validating output path",
+			None,
+		));
+	}
+	Ok(())
 }
 
 fn finish_failed_writes(failed: usize) -> Result<(), FastGmadError> {
@@ -154,13 +167,55 @@ fn read_header(r: &mut impl BufRead) -> Result<(Vec<u8>, Vec<u8>), FastGmadError
 	Ok((title, addon_json))
 }
 
+fn json_depth_within_limit(bytes: &[u8], limit: usize) -> bool {
+	let mut depth = 0usize;
+	let mut in_string = false;
+	let mut escaped = false;
+	for &byte in bytes {
+		if in_string {
+			if escaped {
+				escaped = false;
+			} else if byte == b'\\' {
+				escaped = true;
+			} else if byte == b'"' {
+				in_string = false;
+			}
+			continue;
+		}
+		match byte {
+			b'"' => in_string = true,
+			b'{' | b'[' => {
+				depth += 1;
+				if depth > limit {
+					return false;
+				}
+			}
+			b'}' | b']' => depth = depth.saturating_sub(1),
+			_ => {}
+		}
+	}
+	true
+}
+
+fn parse_addon_json(addon_json: &[u8]) -> Option<serde_json::Map<String, serde_json::Value>> {
+	if !json_depth_within_limit(addon_json, MAX_ADDON_JSON_DEPTH) {
+		return None;
+	}
+	let mut deserializer = serde_json::Deserializer::from_slice(addon_json);
+	deserializer.disable_recursion_limit();
+	let map = serde_json::Map::<String, serde_json::Value>::deserialize(&mut deserializer).ok()?;
+	deserializer.end().ok()?;
+	Some(map)
+}
+
 fn write_addon_json(conf: &ExtractGmaConfig, title: &[u8], addon_json: &[u8]) -> Result<(), FastGmadError> {
 	profiling::scope!("write_addon_json");
 	log::debug!("Writing addon.json...");
+	let addon_json = addon_json.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(addon_json);
 	let path = conf.out.join("addon.json");
 	let mut f = BufWriter::new(File::create(&path).map_err(|e| FastGmadError::io(e, "creating addon.json", Some(&path)))?);
 
-	let res = if let Ok(mut kv) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(addon_json) {
+	let res = if let Some(mut kv) = parse_addon_json(addon_json) {
 		kv.entry("title".to_string())
 			.or_insert_with(|| serde_json::Value::String(String::from_utf8_lossy(title).into_owned()));
 		serde_json::to_writer_pretty(&mut f, &kv)
@@ -231,6 +286,9 @@ fn normalize_entry_path(raw: &[u8]) -> Result<PathBuf, &'static str> {
 		match component {
 			Component::Normal(part) => {
 				let part = part.to_str().ok_or("is not valid UTF-8")?;
+				if component_too_long(part) {
+					return Err("has a component that is too long");
+				}
 				#[cfg(windows)]
 				validate_windows_component(part)?;
 				normalized.push(part);
@@ -248,15 +306,39 @@ fn normalize_entry_path(raw: &[u8]) -> Result<PathBuf, &'static str> {
 	Ok(normalized)
 }
 
+#[cfg(windows)]
+fn component_too_long(component: &str) -> bool {
+	component.encode_utf16().count() > 255
+}
+
+#[cfg(not(windows))]
+fn component_too_long(component: &str) -> bool {
+	component.len() > 255
+}
+
 #[cfg(any(windows, test))]
 fn windows_path_key(text: &str) -> String {
-	text.replace('\\', "/").to_lowercase()
+	let mut key = String::with_capacity(text.len());
+	for ch in text.chars() {
+		match ch {
+			'\\' => key.push('/'),
+			'ẞ' | 'K' | 'ǅ' => key.push(ch),
+			_ => key.extend(ch.to_lowercase()),
+		}
+	}
+	key
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn macos_path_key(text: &str) -> String {
 	use unicode_normalization::UnicodeNormalization;
-	text.nfd().collect::<String>().to_uppercase().to_lowercase().nfd().collect()
+	text.nfd()
+		.collect::<String>()
+		.to_lowercase()
+		.to_uppercase()
+		.to_lowercase()
+		.nfd()
+		.collect()
 }
 
 #[cfg(any(not(any(windows, target_os = "macos")), test))]
@@ -299,8 +381,20 @@ fn entry_path(out: &Path, raw: &[u8], bad_names: &mut u64, seen: &mut HashSet<St
 		return bad_path(out, bad_names, "uses a reserved output name", raw);
 	}
 	let key = path_key(&normalized);
-	if !seen.insert(key) {
+	if seen.contains(&format!("f:{key}")) {
 		return bad_path(out, bad_names, "is a duplicate entry", raw);
+	}
+	if seen.contains(&format!("d:{key}")) {
+		return bad_path(out, bad_names, "conflicts with a directory entry", raw);
+	}
+	for (index, _) in key.match_indices('/') {
+		if seen.contains(&format!("f:{}", &key[..index])) {
+			return bad_path(out, bad_names, "conflicts with a file entry", raw);
+		}
+	}
+	seen.insert(format!("f:{key}"));
+	for (index, _) in key.match_indices('/') {
+		seen.insert(format!("d:{}", &key[..index]));
 	}
 	out.join(normalized)
 }
@@ -416,6 +510,7 @@ struct GmaEntry {
 
 pub fn extract_gma(conf: &ExtractGmaConfig, r: &mut impl BufRead) -> Result<ExtractSummary, FastGmadError> {
 	profiling::scope!("extract_gma");
+	validate_output_path(conf)?;
 	let (title, addon_json) = read_header(r)?;
 	{
 		profiling::scope!("create_output_dir");
@@ -442,6 +537,7 @@ fn total_size(entries: &[GmaEntry]) -> u64 {
 
 pub fn extract_gma_file(conf: &ExtractGmaConfig, path: &Path) -> Result<ExtractSummary, FastGmadError> {
 	profiling::scope!("extract_gma_file");
+	validate_output_path(conf)?;
 	let file = {
 		profiling::scope!("open_gma");
 		File::open(path).map_err(|e| FastGmadError::io(e, "opening GMA file", Some(path)))?
@@ -526,7 +622,13 @@ fn write_entry_streaming(
 		let mut direct = false;
 		let mut write_res = Ok(());
 		{
-			let available = r.fill_buf().map_err(|e| entry_truncated(e, path))?;
+			let available = loop {
+				match r.fill_buf() {
+					Ok(buf) => break buf,
+					Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+					Err(e) => return Err(entry_truncated(e, path)),
+				}
+			};
 			if available.is_empty() {
 				return Err(entry_truncated(std::io::Error::from(std::io::ErrorKind::UnexpectedEof), path));
 			}
@@ -547,7 +649,13 @@ fn write_entry_streaming(
 		if !direct {
 			while filled < chunk_size {
 				let n = {
-					let available = r.fill_buf().map_err(|e| entry_truncated(e, path))?;
+					let available = loop {
+						match r.fill_buf() {
+							Ok(buf) => break buf,
+							Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+							Err(e) => return Err(entry_truncated(e, path)),
+						}
+					};
 					if available.is_empty() {
 						return Err(entry_truncated(std::io::Error::from(std::io::ErrorKind::UnexpectedEof), path));
 					}
@@ -581,6 +689,9 @@ fn write_entry_streaming(
 }
 
 fn queue_cost(entry: &GmaEntry) -> Option<usize> {
+	if entry.size > isize::MAX as u64 {
+		return None;
+	}
 	usize::try_from(entry.size).ok()?.checked_add(QUEUE_ENTRY_OVERHEAD)
 }
 
@@ -784,6 +895,19 @@ fn extract_entries_parallel(conf: &ExtractGmaConfig, gma_path: &Path, entries: &
 	finish_failed_writes(failed_writes.load(Ordering::Relaxed))
 }
 
+fn validate_entry_range(file: &File, path: &Path, mut position: u64, mut remaining: u64, scratch: &mut Vec<u8>) -> Result<(), FastGmadError> {
+	while remaining > 0 {
+		let chunk = remaining.min(COPY_CHUNK) as usize;
+		if scratch.len() < chunk {
+			scratch.resize(chunk, 0);
+		}
+		read_exact_at(file, &mut scratch[..chunk], position).map_err(|e| entry_truncated(e, path))?;
+		position += chunk as u64;
+		remaining -= chunk as u64;
+	}
+	Ok(())
+}
+
 fn write_entry_at(
 	file: &File,
 	entry: &GmaEntry,
@@ -792,24 +916,26 @@ fn write_entry_at(
 	tally: &CrcTally,
 	index: usize,
 ) -> Result<(), FastGmadError> {
+	write_entry_at_with(file, entry, scratch, failed_writes, tally, index, |path| File::create(path))
+}
+
+fn write_entry_at_with<W: Write>(
+	file: &File,
+	entry: &GmaEntry,
+	scratch: &mut Vec<u8>,
+	failed_writes: &AtomicUsize,
+	tally: &CrcTally,
+	index: usize,
+	create: impl FnOnce(&Path) -> std::io::Result<W>,
+) -> Result<(), FastGmadError> {
 	profiling::scope!("write_entry_at");
 	let path = entry.path.as_path();
-	let mut out = match File::create(path) {
+	let mut out = match create(path) {
 		Ok(f) => f,
 		Err(e) => {
 			log::warn!("Failed to create \"{}\": {}", path.display(), e);
 			failed_writes.fetch_add(1, Ordering::Relaxed);
-			let mut remaining = entry.size;
-			let mut position = entry.offset;
-			while remaining > 0 {
-				let chunk = remaining.min(COPY_CHUNK) as usize;
-				if scratch.len() < chunk {
-					scratch.resize(chunk, 0);
-				}
-				read_exact_at(file, &mut scratch[..chunk], position).map_err(|e| entry_truncated(e, path))?;
-				position += chunk as u64;
-				remaining -= chunk as u64;
-			}
+			validate_entry_range(file, path, entry.offset, entry.size, scratch)?;
 			return Ok(());
 		}
 	};
@@ -823,14 +949,15 @@ fn write_entry_at(
 			scratch.resize(chunk, 0);
 		}
 		read_exact_at(file, &mut scratch[..chunk], position).map_err(|e| entry_truncated(e, path))?;
-		hasher.update(&scratch[..chunk]);
+		position += chunk as u64;
+		remaining -= chunk as u64;
 		if let Err(e) = out.write_all(&scratch[..chunk]) {
 			log::warn!("Failed to write \"{}\": {}", path.display(), e);
 			failed_writes.fetch_add(1, Ordering::Relaxed);
+			validate_entry_range(file, path, position, remaining, scratch)?;
 			return Ok(());
 		}
-		position += chunk as u64;
-		remaining -= chunk as u64;
+		hasher.update(&scratch[..chunk]);
 	}
 	verify_crc(path, entry.crc, hasher.finalize(), tally, index);
 	Ok(())
@@ -972,6 +1099,9 @@ mod tests {
 		assert_eq!(macos_path_key("CAFÉ.TXT"), macos_path_key("café.txt"));
 		assert_eq!(macos_path_key("badnameſ"), macos_path_key("badnames"));
 		assert_eq!(macos_path_key("ς.txt"), macos_path_key("σ.txt"));
+		assert_eq!(macos_path_key("ß.txt"), macos_path_key("ẞ.txt"));
+		assert_eq!(macos_path_key("ß.txt"), "ss.txt");
+		assert_eq!(macos_path_key("ẞ.txt"), "ss.txt");
 		assert_ne!(macos_path_key("x².txt"), macos_path_key("x2.txt"));
 	}
 
@@ -980,6 +1110,17 @@ mod tests {
 		assert_ne!(windows_path_key("ς.txt"), windows_path_key("σ.txt"));
 		assert_ne!(windows_path_key("ſ.txt"), windows_path_key("s.txt"));
 		assert_eq!(windows_path_key("a\\b.txt"), windows_path_key("a/b.txt"));
+	}
+
+	#[test]
+	fn windows_path_key_matches_ntfs_distinctions() {
+		assert_ne!(windows_path_key("ß.txt"), windows_path_key("ẞ.txt"));
+		assert_ne!(windows_path_key("K.txt"), windows_path_key("k.txt"));
+		assert_ne!(windows_path_key("ǅ.txt"), windows_path_key("ǆ.txt"));
+		assert_ne!(windows_path_key("K.txt"), windows_path_key("K.txt"));
+		assert_eq!(windows_path_key("Σ.txt"), windows_path_key("σ.txt"));
+		assert_eq!(windows_path_key("Ǆ.txt"), windows_path_key("ǆ.txt"));
+		assert_eq!(windows_path_key("AbC.txt"), windows_path_key("aBc.txt"));
 	}
 
 	#[test]
@@ -994,5 +1135,90 @@ mod tests {
 			assert_eq!(buf.len(), size as usize);
 			assert_eq!(buf.capacity(), size as usize);
 		}
+	}
+
+	struct FailingWriter;
+
+	impl Write for FailingWriter {
+		fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+			Err(std::io::Error::other("simulated write failure"))
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	fn source_file(tag: &str, bytes: &[u8]) -> (PathBuf, File) {
+		let path = std::env::temp_dir().join(format!("fastgmad-unit-{}-{tag}.gma", std::process::id()));
+		let mut file = File::create(&path).unwrap();
+		file.write_all(bytes).unwrap();
+		file.flush().unwrap();
+		drop(file);
+		let file = File::open(&path).unwrap();
+		(path, file)
+	}
+
+	#[test]
+	fn positional_write_failure_with_valid_range_reports_generic_error() {
+		let out = std::env::temp_dir().join(format!("fastgmad-unit-{}-pos-write-ok", std::process::id()));
+		let _ = std::fs::remove_dir_all(&out);
+		std::fs::create_dir_all(&out).unwrap();
+		let (source_path, source) = source_file("pos-write-ok", b"data");
+		let entry = GmaEntry {
+			path: out.join("out.txt"),
+			offset: 0,
+			size: 4,
+			crc: 0x1234_5678,
+		};
+		let mut scratch = Vec::new();
+		let failed = AtomicUsize::new(0);
+		let tally = CrcTally::default();
+
+		write_entry_at_with(&source, &entry, &mut scratch, &failed, &tally, 0, |_| {
+			Ok::<_, std::io::Error>(FailingWriter)
+		})
+		.unwrap();
+
+		assert_eq!(failed.load(Ordering::Relaxed), 1);
+		assert_eq!(tally.checked.load(Ordering::Relaxed), 0);
+		let err = finish_failed_writes(failed.load(Ordering::Relaxed)).unwrap_err();
+		assert!(format!("{err}").contains("failed to write"), "unexpected error: {err}");
+		let _ = std::fs::remove_dir_all(&out);
+		let _ = std::fs::remove_file(&source_path);
+	}
+
+	#[test]
+	fn positional_write_failure_validates_truncated_remaining_range() {
+		let out = std::env::temp_dir().join(format!("fastgmad-unit-{}-pos-write-truncated", std::process::id()));
+		let _ = std::fs::remove_dir_all(&out);
+		std::fs::create_dir_all(&out).unwrap();
+		let source_bytes = vec![0xAB; COPY_CHUNK as usize + 10];
+		let (source_path, source) = source_file("pos-write-truncated", &source_bytes);
+		let entry = GmaEntry {
+			path: out.join("cut.bin"),
+			offset: 0,
+			size: COPY_CHUNK + 100,
+			crc: 0x1234_5678,
+		};
+		let mut scratch = Vec::new();
+		let failed = AtomicUsize::new(0);
+		let tally = CrcTally::default();
+
+		let err = write_entry_at_with(&source, &entry, &mut scratch, &failed, &tally, 0, |_| {
+			Ok::<_, std::io::Error>(FailingWriter)
+		})
+		.unwrap_err();
+
+		let message = format!("{err}");
+		assert!(matches!(err.kind, FastGmadErrorKind::InvalidGma(_)), "unexpected error: {message}");
+		assert!(
+			message.contains("truncated") && message.contains("cut.bin"),
+			"unexpected error: {message}"
+		);
+		assert_eq!(failed.load(Ordering::Relaxed), 1);
+		assert_eq!(tally.checked.load(Ordering::Relaxed), 0);
+		let _ = std::fs::remove_dir_all(&out);
+		let _ = std::fs::remove_file(&source_path);
 	}
 }

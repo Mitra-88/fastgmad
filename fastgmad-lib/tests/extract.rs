@@ -1,13 +1,17 @@
 use fastgmad::extract::{ExtractGmaConfig, extract_gma, extract_gma_file};
 use std::{
-	io::{BufReader, Cursor, Read, Write},
+	io::{BufRead, BufReader, Cursor, Read, Write},
 	num::NonZeroUsize,
 	path::{Path, PathBuf},
 };
 
-fn push_nul(buf: &mut Vec<u8>, s: &str) {
-	buf.extend_from_slice(s.as_bytes());
+fn push_nul_bytes(buf: &mut Vec<u8>, s: &[u8]) {
+	buf.extend_from_slice(s);
 	buf.push(0);
+}
+
+fn push_nul(buf: &mut Vec<u8>, s: &str) {
+	push_nul_bytes(buf, s.as_bytes());
 }
 
 fn build_gma_from(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -16,14 +20,18 @@ fn build_gma_from(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn build_gma_with_crc(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+	build_gma_with_meta("Test Addon", b"{}", entries)
+}
+
+fn build_gma_with_meta(title: &str, addon_json: &[u8], entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
 	let mut b = Vec::new();
 	b.extend_from_slice(b"GMAD");
 	b.push(3);
 	b.extend_from_slice(&0u64.to_le_bytes());
 	b.extend_from_slice(&0u64.to_le_bytes());
 	b.push(0);
-	push_nul(&mut b, "Test Addon");
-	push_nul(&mut b, "{}");
+	push_nul(&mut b, title);
+	push_nul_bytes(&mut b, addon_json);
 	push_nul(&mut b, "author");
 	b.extend_from_slice(&0u32.to_le_bytes());
 
@@ -80,6 +88,39 @@ fn assert_extracted(out: &Path) {
 	assert_eq!(std::fs::read(out.join("badnames/1.unk")).unwrap(), b"duplicate");
 	let json = std::fs::read_to_string(out.join("addon.json")).unwrap();
 	assert!(json.contains("Test Addon"));
+}
+
+#[test]
+fn default_config_with_empty_output_path_is_rejected() {
+	struct CwdGuard(PathBuf);
+	impl Drop for CwdGuard {
+		fn drop(&mut self) {
+			let _ = std::env::set_current_dir(&self.0);
+		}
+	}
+
+	let sandbox = temp_out("empty-out-sandbox");
+	std::fs::create_dir_all(&sandbox).unwrap();
+	let gma = build_gma();
+	let gma_path = write_gma("empty-out-gma", &gma);
+	let guard = CwdGuard(std::env::current_dir().unwrap());
+	std::env::set_current_dir(&sandbox).unwrap();
+	let results = [
+		extract_gma(&ExtractGmaConfig::default(), &mut Cursor::new(gma.clone())),
+		extract_gma_file(&ExtractGmaConfig::default(), &gma_path),
+	];
+	for (index, result) in results.into_iter().enumerate() {
+		let err = result.expect_err("empty output path must fail");
+		assert!(format!("{err}").contains("output path is empty"), "case {index}: unexpected error: {err}");
+	}
+	assert_eq!(
+		std::fs::read_dir(&sandbox).unwrap().count(),
+		0,
+		"empty output path wrote files into the current directory"
+	);
+	drop(guard);
+	let _ = std::fs::remove_dir_all(&sandbox);
+	let _ = std::fs::remove_file(&gma_path);
 }
 
 #[test]
@@ -151,6 +192,49 @@ fn overlong_parent_component_redirects_entry_to_badnames() {
 	assert_eq!((summary.entries, summary.bad_names), (2, 1));
 	let _ = std::fs::remove_dir_all(&out);
 	let _ = std::fs::remove_file(&gma_path);
+}
+
+#[test]
+fn overlong_leaf_component_redirects_entry_to_badnames() {
+	let out = temp_out("overlong-leaf");
+	let long_leaf = "a".repeat(300);
+	let gma = build_gma_from(&[(long_leaf.as_str(), b"bad"), ("ok.txt", b"ok")]);
+	let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), b"bad");
+	assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok");
+	assert_eq!((summary.entries, summary.bad_names), (2, 1));
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn file_directory_prefix_conflicts_redirect_later_entry() {
+	for (tag, entries, winner, winner_data, loser_data) in [
+		(
+			"file-first",
+			[("a", b"file".as_slice()), ("a/b", b"nested".as_slice())],
+			"a",
+			b"file".as_slice(),
+			b"nested".as_slice(),
+		),
+		(
+			"dir-first",
+			[("a/b", b"nested".as_slice()), ("a", b"file".as_slice())],
+			"a/b",
+			b"nested".as_slice(),
+			b"file".as_slice(),
+		),
+	] {
+		let out = temp_out(tag);
+		let mut all = entries.to_vec();
+		all.push(("ok.txt", b"ok"));
+		let gma = build_gma_from(&all);
+		let summary = extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+		assert_eq!(std::fs::read(out.join(winner)).unwrap(), winner_data, "{tag}");
+		assert_eq!(std::fs::read(out.join("badnames/0.unk")).unwrap(), loser_data, "{tag}");
+		assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok", "{tag}");
+		assert_eq!((summary.entries, summary.bad_names), (3, 1), "{tag}");
+		let _ = std::fs::remove_dir_all(&out);
+	}
 }
 
 #[test]
@@ -720,6 +804,47 @@ fn reserved_addon_json_entries_do_not_overwrite_metadata_or_abort() {
 }
 
 #[test]
+fn addon_json_strips_utf8_bom_before_parsing() {
+	let addon = b"\xEF\xBB\xBF{\"author\":\"someone\",\"title\":\"Custom\"}";
+	let gma = build_gma_with_meta("Fallback", addon, &[]);
+	let out = temp_out("addon-bom");
+	extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	let json = std::fs::read_to_string(out.join("addon.json")).unwrap();
+	assert!(json.contains("\"author\": \"someone\""), "unexpected addon.json: {json}");
+	assert!(json.contains("\"title\": \"Custom\""), "unexpected addon.json: {json}");
+	assert!(!json.contains("description"), "BOM JSON fell back to stub: {json}");
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn addon_json_preserves_large_integers() {
+	let digits = "1234567890123456789012345678901234567890";
+	let addon = format!("{{\"big\":{digits}}}");
+	let gma = build_gma_with_meta("Test Addon", addon.as_bytes(), &[]);
+	let out = temp_out("addon-big-int");
+	extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	let json = std::fs::read_to_string(out.join("addon.json")).unwrap();
+	assert!(json.contains(digits), "large integer was not preserved: {json}");
+	assert!(!json.contains("description"), "JSON fell back to stub: {json}");
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn addon_json_accepts_deeply_nested_objects() {
+	let depth = 140;
+	let addon = format!("{{\"deep\":{}1{}}}", "[".repeat(depth), "]".repeat(depth));
+	let gma = build_gma_with_meta("Test Addon", addon.as_bytes(), &[]);
+	let out = temp_out("addon-deep");
+	extract_gma(&test_conf(&out, 1), &mut Cursor::new(gma)).unwrap();
+	let json = std::fs::read_to_string(out.join("addon.json")).unwrap();
+	assert!(json.contains("\"deep\""), "nested JSON fell back to stub: {json}");
+	assert!(json.contains("\"title\": \"Test Addon\""), "missing title: {json}");
+	assert!(!json.contains("description"), "nested JSON fell back to stub: {json}");
+	assert_eq!(json.matches('[').count(), depth, "unexpected nesting depth in addon.json: {json}");
+	let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
 fn oversized_entry_name_is_rejected() {
 	let long_name = "a".repeat(64 * 1024 + 1);
 	let gma = build_gma_from(&[(long_name.as_str(), b"x")]);
@@ -804,6 +929,20 @@ fn huge_declared_entry_does_not_overflow_or_panic() {
 	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
 }
 
+#[test]
+fn huge_declared_entry_with_max_memory_cap_does_not_panic() {
+	let mut gma = build_gma_from(&[("big/cut.bin", b"x")]);
+	let index_size_offset = 4 + 1 + 16 + 1 + "Test Addon\0".len() + "{}\0".len() + "author\0".len() + 4 + 4 + "big/cut.bin\0".len();
+	gma[index_size_offset..index_size_offset + 8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+	let out = temp_out("huge-declared-max-cap");
+	let conf = ExtractGmaConfig {
+		max_io_memory_usage: NonZeroUsize::new(usize::MAX).unwrap(),
+		..test_conf(&out, 4)
+	};
+	let err = extract_gma(&conf, &mut Cursor::new(gma)).unwrap_err();
+	assert!(format!("{err}").contains("truncated"), "unexpected error: {err}");
+}
+
 struct ShrinkingFillBuf {
 	data: Vec<u8>,
 	pos: usize,
@@ -852,6 +991,60 @@ fn stream_engine_tolerates_shorter_repeated_fill_buf() {
 	assert_eq!(std::fs::read(out.join("a/data.bin")).unwrap(), data);
 	assert_eq!(summary.entries, 1);
 	let _ = std::fs::remove_dir_all(&out);
+}
+
+struct InterruptingBufRead {
+	data: Vec<u8>,
+	pos: usize,
+	max_chunk: usize,
+	interrupt_at: usize,
+	interrupted: bool,
+}
+
+impl Read for InterruptingBufRead {
+	fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+		let available = self.fill_buf()?;
+		let n = available.len().min(buf.len());
+		buf[..n].copy_from_slice(&available[..n]);
+		self.consume(n);
+		Ok(n)
+	}
+}
+
+impl std::io::BufRead for InterruptingBufRead {
+	fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+		if !self.interrupted && self.pos >= self.interrupt_at {
+			self.interrupted = true;
+			return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "simulated interruption"));
+		}
+		let end = self.pos.saturating_add(self.max_chunk).min(self.data.len());
+		Ok(&self.data[self.pos..end])
+	}
+
+	fn consume(&mut self, amt: usize) {
+		self.pos += amt;
+	}
+}
+
+#[test]
+fn stream_engine_retries_interrupted_fill_buf() {
+	let data = b"interrupt-data";
+	let gma = build_gma_from(&[("a/data.bin", data)]);
+	let data_start = gma.len() - data.len();
+	for (tag, max_chunk, interrupt_at) in [("direct", usize::MAX, data_start), ("coalesced", 3, data_start + 3)] {
+		let out = temp_out(&format!("interrupted-fill-buf-{tag}"));
+		let mut reader = InterruptingBufRead {
+			data: gma.clone(),
+			pos: 0,
+			max_chunk,
+			interrupt_at,
+			interrupted: false,
+		};
+		let summary = extract_gma(&test_conf(&out, 1), &mut reader).unwrap();
+		assert_eq!(std::fs::read(out.join("a/data.bin")).unwrap(), data);
+		assert_eq!(summary.entries, 1);
+		let _ = std::fs::remove_dir_all(&out);
+	}
 }
 
 #[test]

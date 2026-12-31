@@ -36,20 +36,26 @@ fn main() {
 			std::process::exit(1);
 		}
 		Err(FastGmadBinError::PrintHelp(None)) => {
-			print_help(Output::Stderr);
+			let _ = print_help(Output::Stderr);
 			std::process::exit(2);
 		}
 		Err(FastGmadBinError::PrintHelp(Some(msg))) => {
 			log::error!("{msg}\n");
-			print_help(Output::Stderr);
+			let _ = print_help(Output::Stderr);
 			std::process::exit(2);
 		}
 		Err(FastGmadBinError::ShowHelp) => {
-			print_help(Output::Stdout);
+			if let Err(err) = print_help(Output::Stdout) {
+				log::error!("Failed to write help: {err}\n");
+				std::process::exit(1);
+			}
 			std::process::exit(0);
 		}
 		Err(FastGmadBinError::ShowVersion) => {
-			print_version();
+			if let Err(err) = print_version() {
+				log::error!("Failed to write version: {err}\n");
+				std::process::exit(1);
+			}
 			std::process::exit(0);
 		}
 	}
@@ -95,31 +101,38 @@ impl Palette {
 	}
 }
 
-fn print_help(target: Output) {
+fn print_help(target: Output) -> io::Result<()> {
 	match target {
 		Output::Stdout => {
 			let stdout = io::stdout();
 			let palette = Palette::for_terminal(stdout.is_terminal());
 			let mut out = stdout.lock();
-			let _ = write_usage(&mut out, palette);
-			let _ = out.flush();
+			emit_help(&mut out, palette)
 		}
 		Output::Stderr => {
 			let stderr = io::stderr();
 			let palette = Palette::for_terminal(stderr.is_terminal());
 			let mut out = stderr.lock();
-			let _ = write_usage(&mut out, palette);
-			let _ = out.flush();
+			emit_help(&mut out, palette)
 		}
 	}
 }
 
-fn print_version() {
+fn print_version() -> io::Result<()> {
 	let stdout = io::stdout();
 	let palette = Palette::for_terminal(stdout.is_terminal());
 	let mut out = stdout.lock();
-	let _ = write_version(&mut out, palette);
-	let _ = out.flush();
+	emit_version(&mut out, palette)
+}
+
+fn emit_help(out: &mut impl Write, palette: Palette) -> io::Result<()> {
+	write_usage(out, palette)?;
+	out.flush()
+}
+
+fn emit_version(out: &mut impl Write, palette: Palette) -> io::Result<()> {
+	write_version(out, palette)?;
+	out.flush()
 }
 
 fn write_usage(out: &mut impl Write, palette: Palette) -> io::Result<()> {
@@ -199,6 +212,31 @@ fn print_summary(summary: &ExtractSummary, out: &mut impl Write, piped: bool) ->
 	out.flush()
 }
 
+fn sanitize_log_lines(message: &str) -> Vec<String> {
+	let mut lines = Vec::new();
+	let mut current = String::new();
+	let mut chars = message.chars().peekable();
+	while let Some(ch) = chars.next() {
+		let line_break = match ch {
+			'\r' => {
+				if chars.peek() == Some(&'\n') {
+					chars.next();
+				}
+				true
+			}
+			'\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => true,
+			_ => false,
+		};
+		if line_break {
+			lines.push(std::mem::take(&mut current));
+		} else if !ch.is_control() {
+			current.push(ch);
+		}
+	}
+	lines.push(current);
+	lines
+}
+
 fn init_logger() {
 	struct Logger(Instant);
 	impl log::Log for Logger {
@@ -212,11 +250,7 @@ fn init_logger() {
 				record.level().as_str().chars().next().unwrap_or(' ').to_string()
 			};
 			let message = record.args().to_string();
-			let mut lines = message.split('\n');
-			if let Some(first) = lines.next() {
-				eprintln!("{prefix}{first}");
-			}
-			for line in lines {
+			for line in sanitize_log_lines(&message) {
 				if line.is_empty() {
 					eprintln!();
 				} else {
@@ -245,7 +279,7 @@ fn bin() -> Result<ExtractSummary, FastGmadBinError> {
 	}
 	let path = Path::new(&cmd);
 
-	if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gma")) {
+	if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gma")) || path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".gma")) {
 		if let Some(extra) = args.next() {
 			let message = format!("Unexpected argument '{}'", extra.to_string_lossy());
 			return Err(FastGmadBinError::PrintHelp(Some(Box::leak(message.into_boxed_str()))));
@@ -376,5 +410,32 @@ mod tests {
 		assert!(palette.heading("Usage:").contains('\x1b'));
 		assert!(palette.accent("-out").contains('\x1b'));
 		assert!(palette.muted("build").contains('\x1b'));
+	}
+
+	#[test]
+	fn help_and_version_emit_write_and_flush_errors() {
+		let palette = Palette { enabled: false };
+		for fail_write in [true, false] {
+			let mut writer = FailingWriter { fail_write };
+			assert!(emit_help(&mut writer, palette).is_err(), "help fail_write={fail_write}");
+			let mut writer = FailingWriter { fail_write };
+			assert!(emit_version(&mut writer, palette).is_err(), "version fail_write={fail_write}");
+		}
+		let mut help = Vec::new();
+		emit_help(&mut help, palette).unwrap();
+		assert!(String::from_utf8(help).unwrap().contains("Usage:"));
+		let mut version = Vec::new();
+		emit_version(&mut version, palette).unwrap();
+		assert!(String::from_utf8(version).unwrap().contains("Profile"));
+	}
+
+	#[test]
+	fn log_lines_split_all_line_breaks_and_strip_controls() {
+		let message = "one\r\ntwo\rthree\n\nfour\u{2028}five\u{2029}six\u{0085}seven\u{000B}eight\u{000C}nine\n";
+		assert_eq!(
+			sanitize_log_lines(message),
+			vec!["one", "two", "three", "", "four", "five", "six", "seven", "eight", "nine", ""]
+		);
+		assert_eq!(sanitize_log_lines("a\x1b[31mred\x00\u{7}b\tc"), vec!["a[31mredbc"]);
 	}
 }

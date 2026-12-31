@@ -22,11 +22,13 @@ pub struct PrintHelp(pub Option<&'static str>);
 #[cfg(feature = "binary")]
 pub fn default_output_path(input: &std::path::Path) -> Result<PathBuf, PrintHelp> {
 	use std::path::Component;
+	let invalid = || PrintHelp(Some("Default output path is invalid. Please specify an output folder with -out"));
+	if input.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".gma")) {
+		return Err(invalid());
+	}
 	let out = input.with_extension("");
-	if out.components().next_back() == Some(Component::ParentDir) {
-		return Err(PrintHelp(Some(
-			"Default output path is invalid. Please specify an output folder with -out",
-		)));
+	if out.as_os_str().is_empty() || out.components().next_back() == Some(Component::ParentDir) {
+		return Err(invalid());
 	}
 	Ok(out)
 }

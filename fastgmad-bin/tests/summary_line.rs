@@ -196,6 +196,28 @@ fn newline_in_bad_entry_name_cannot_forge_log_lines() {
 }
 
 #[test]
+fn carriage_return_and_escape_in_entry_name_cannot_forge_lines_or_ansi() {
+	let name = "../bad\rEforged\x1b[31m";
+	let mut bytes = gma_entry(name, b"hello", 0);
+	bytes.truncate(bytes.len() - 2);
+	let run = run_case("cr-esc-name", &bytes, &[]);
+	assert_eq!(run.code, 1);
+	assert!(!run.stderr.contains('\r'), "raw CR in stderr: {:?}", run.stderr);
+	assert!(!run.stderr.contains('\x1b'), "raw ESC in stderr: {:?}", run.stderr);
+	for line in run.stderr.lines().filter(|line| !line.is_empty()) {
+		assert!(
+			line.starts_with('E') || line.starts_with('W') || line.starts_with("[+"),
+			"unprefixed log line: {line:?}"
+		);
+		assert!(!line.starts_with("Eforged"), "forged error line: {line:?}");
+	}
+	let error_lines: Vec<&str> = run.stderr.lines().filter(|line| line.starts_with('E')).collect();
+	assert_eq!(error_lines.len(), 1, "unexpected error lines in stderr: {error_lines:?}");
+	assert!(error_lines[0].contains("truncated"), "unexpected error line: {:?}", error_lines[0]);
+	let _ = std::fs::remove_dir_all(&run.dir);
+}
+
+#[test]
 fn positional_extra_argument_exits_two() {
 	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-positional-extra", std::process::id()));
 	let _ = std::fs::remove_dir_all(&dir);
@@ -258,6 +280,47 @@ fn default_output_path_with_trailing_parent_component_exits_two() {
 	assert!(!root.join("addon.json").exists());
 	assert!(!root.join("dir").join("addon.json").exists());
 	let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dot_gma_direct_argument_uses_default_output_validation() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-dot-gma-direct", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	std::fs::write(dir.join(".gma"), gma(HELLO_CRC)).unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.current_dir(&dir)
+		.arg(".gma")
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(2));
+	assert!(output.stdout.is_empty());
+	let stderr = String::from_utf8(output.stderr).unwrap();
+	assert!(stderr.contains("Default output path is invalid"), "unexpected stderr: {stderr}");
+	assert!(stderr.contains("-out"), "unexpected stderr: {stderr}");
+	assert!(!stderr.contains("Unknown command"), "unexpected stderr: {stderr}");
+	assert!(!dir.join("addon.json").exists());
+	assert!(!dir.join("out").exists());
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dot_gma_extracts_with_explicit_output() {
+	let dir: PathBuf = std::env::temp_dir().join(format!("fastgmad-bin-test-{}-dot-gma-extract", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+	std::fs::write(dir.join(".gma"), gma(HELLO_CRC)).unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+		.current_dir(&dir)
+		.args(["extract", "-file", ".gma", "-out", "out"])
+		.stdin(Stdio::null())
+		.output()
+		.unwrap();
+	assert_eq!(output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+	assert!(String::from_utf8_lossy(&output.stdout).contains("\"entries\":1"));
+	assert_eq!(std::fs::read(dir.join("out/lua/a.lua")).unwrap(), b"hello");
+	let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
