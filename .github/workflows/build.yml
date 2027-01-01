@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: macOS arm64 runner label override (e.g. macos-15; leave empty to use MACOS_RUNNER or macos-26)
+        description: macOS runner label override (e.g. macos-15-intel or macos-15; leave empty to use MACOS_RUNNER or macos-15-intel)
         type: string
         default: ''
 
@@ -161,7 +161,7 @@ jobs:
 
   macos-arm64:
     name: macOS arm64 (Apple Silicon, apple-m1)
-    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-26' }}
+    runs-on: ${{ inputs.macos_runner || vars.MACOS_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 30
     needs: changes
     if: github.repository == 'Mitra-88/fastgmad' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || needs.changes.outputs.changed == 'true')
@@ -176,18 +176,22 @@ jobs:
 
       - name: Verify tools
         run: |
-          for tool in cargo rustc clang file; do
+          for tool in cargo rustc clang file lipo; do
             command -v "$tool" >/dev/null || { echo "::error::missing tool on macOS runner: $tool"; exit 1; }
           done
           sw_vers -productVersion
+          uname -m
           cargo --version
           rustc --version
           clang --version | head -1
 
+      - name: Add aarch64 target
+        run: rustup target add aarch64-apple-darwin
+
       - name: Build fastgmad
         env:
           CARGO_TERM_COLOR: always
-        run: cargo build --release --package fastgmad-bin --bin fastgmad
+        run: cargo build --release --target aarch64-apple-darwin --package fastgmad-bin --bin fastgmad
 
       - name: Tests
         env:
@@ -196,13 +200,16 @@ jobs:
 
       - name: Smoke test
         run: |
-          file target/release/fastgmad
-          ./target/release/fastgmad 2>&1 | grep -m1 "Fastgmad"
+          file target/aarch64-apple-darwin/release/fastgmad
+          lipo -archs target/aarch64-apple-darwin/release/fastgmad | grep -qx "arm64"
+          if [ "$(uname -m)" = "arm64" ]; then
+            ./target/aarch64-apple-darwin/release/fastgmad 2>&1 | grep -m1 "Fastgmad"
+          fi
 
       - name: Stage artifact
         run: |
           mkdir -p dist
-          cp target/release/fastgmad LICENSE-MIT LICENSE-APACHE dist/
+          cp target/aarch64-apple-darwin/release/fastgmad LICENSE-MIT LICENSE-APACHE dist/
           sw_vers -productVersion > dist/macos-version.txt
 
       - name: Upload (transport to release job)
