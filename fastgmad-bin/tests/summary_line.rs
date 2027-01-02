@@ -347,16 +347,18 @@ fn option_token_after_out_is_rejected() {
 	let _ = std::fs::remove_dir_all(&dir);
 	std::fs::create_dir_all(&dir).unwrap();
 	std::fs::write(dir.join("addon.gma"), gma(HELLO_CRC)).unwrap();
-	let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
-		.current_dir(&dir)
-		.args(["extract", "-out", "--strict", "-file", "addon.gma"])
-		.stdin(Stdio::null())
-		.output()
-		.unwrap();
-	assert_eq!(output.status.code(), Some(2));
-	assert!(output.stdout.is_empty());
-	assert!(String::from_utf8(output.stderr).unwrap().contains("Expected a value after -out"));
-	assert!(!dir.join("--strict").exists());
+	for token in ["--strict", "--protocol"] {
+		let output = Command::new(env!("CARGO_BIN_EXE_fastgmad"))
+			.current_dir(&dir)
+			.args(["extract", "-out", token, "-file", "addon.gma"])
+			.stdin(Stdio::null())
+			.output()
+			.unwrap();
+		assert_eq!(output.status.code(), Some(2));
+		assert!(output.stdout.is_empty());
+		assert!(String::from_utf8(output.stderr).unwrap().contains("Expected a value after -out"));
+		assert!(!dir.join(token).exists());
+	}
 	let _ = std::fs::remove_dir_all(&dir);
 }
 

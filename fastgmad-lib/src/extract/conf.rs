@@ -67,7 +67,18 @@ fn is_option_token(arg: &std::ffi::OsStr) -> bool {
 	matches!(
 		arg.to_str(),
 		Some(
-			"-out" | "-file" | "-stdin" | "--strict" | "--report" | "-max-io-threads" | "-max-io-memory-usage" | "-h" | "--help" | "-V" | "--version"
+			"-out"
+				| "-file"
+				| "-stdin"
+				| "--strict"
+				| "--report"
+				| "-max-io-threads"
+				| "-max-io-memory-usage"
+				| "-h"
+				| "--help"
+				| "-V"
+				| "--version"
+				| "--protocol"
 		)
 	)
 }

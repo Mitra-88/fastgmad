@@ -21,7 +21,7 @@ Fastgmad is a fast, extraction-only fork of [WilliamVenner/fastgmad](https://git
 | Report | `extract --report <path>` writes an atomic per-entry JSON report (`v` 2) after a successful extraction. `--protocol` prints the handshake line `{"v":1,"report_v":2,"version":"<package version>"}`. |
 | Diagnostics | `-h`/`--help` (also after `extract`) prints compact usage; `-V`/`--version` (also after `extract`) prints the version, build profile, time, commit, and target. Colors respect `NO_COLOR`. |
 | Defaults | `-max-io-threads` defaults to `cores - 2` (capped at three quarters of available cores, clamped to `1..=32`); `-max-io-memory-usage` defaults to 256 MiB. |
-| Binaries | Nightly builds publish binaries for Windows x64, Linux x64, and macOS arm64. |
+| Binaries | Nightly builds publish binaries for Windows x64 and Linux x64. |
 
 ## Installation
 
@@ -31,7 +31,6 @@ Prebuilt binaries are available on the [Releases](https://github.com/Mitra-88/fa
 | --- | --- |
 | Windows | x64 (`x86-64-v3`) |
 | Linux | x64 (`x86-64-v3`) |
-| macOS | arm64 (Apple Silicon) |
 
 ## Building
 

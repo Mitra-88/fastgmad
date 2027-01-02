@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::{
 	borrow::Cow,
 	collections::{HashMap, VecDeque},
-	fs::File,
+	fs::{File, OpenOptions},
 	io::{BufRead, BufReader, BufWriter, Seek, Write},
 	path::{Component, Path, PathBuf},
 	sync::{
 		Condvar, Mutex,
-		atomic::{AtomicBool, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 	},
 };
 
@@ -599,19 +599,7 @@ fn windows_path_key(text: &str) -> String {
 	windows_uppercase(&normalized)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn macos_path_key(text: &str) -> String {
-	use unicode_normalization::UnicodeNormalization;
-	text.nfd()
-		.collect::<String>()
-		.to_lowercase()
-		.to_uppercase()
-		.to_lowercase()
-		.nfd()
-		.collect()
-}
-
-#[cfg(any(not(any(windows, target_os = "macos")), test))]
+#[cfg(any(not(windows), test))]
 fn posix_path_key(text: &str) -> String {
 	text.to_string()
 }
@@ -621,12 +609,7 @@ fn path_key(path: &Path) -> String {
 	windows_path_key(&path.to_string_lossy())
 }
 
-#[cfg(target_os = "macos")]
-fn path_key(path: &Path) -> String {
-	macos_path_key(&path.to_string_lossy())
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 fn path_key(path: &Path) -> String {
 	posix_path_key(&path.to_string_lossy())
 }
@@ -911,29 +894,35 @@ fn build_report(entries: &[GmaEntry], outcomes: &EntryOutcomes, summary: &Extrac
 	}
 }
 
+static REPORT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn report_temp_path(path: &Path) -> Result<PathBuf, FastGmadError> {
-	let file_name = path.file_name().ok_or_else(|| {
-		FastGmadError::io(
+	if path.file_name().is_none() {
+		return Err(FastGmadError::io(
 			std::io::Error::new(std::io::ErrorKind::InvalidInput, "report path has no file name"),
 			"writing extraction report",
 			Some(path),
-		)
-	})?;
-	let mut temp_name = std::ffi::OsString::from(".");
-	temp_name.push(file_name);
-	temp_name.push(format!(".{}.tmp", std::process::id()));
+		));
+	}
 	let parent = path.parent().unwrap_or_else(|| Path::new(""));
-	Ok(parent.join(temp_name))
+	let sequence = REPORT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+	Ok(parent.join(format!(".fastgmad-report-{}-{sequence}.tmp", std::process::id())))
 }
 
 fn write_report(path: &Path, report: &ExtractionReport) -> Result<(), FastGmadError> {
-	let json = serde_json::to_vec(report).map_err(|e| FastGmadError::io(std::io::Error::from(e), "serializing extraction report", None))?;
-	let temp_path = report_temp_path(path)?;
+	let (temp_path, file) = loop {
+		let candidate = report_temp_path(path)?;
+		match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+			Ok(file) => break (candidate, file),
+			Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+			Err(error) => return Err(FastGmadError::io(error, "writing extraction report", Some(path))),
+		}
+	};
 	let result = (|| -> std::io::Result<()> {
-		let mut file = File::create(&temp_path)?;
-		file.write_all(&json)?;
-		file.flush()?;
-		drop(file);
+		let mut writer = BufWriter::new(file);
+		serde_json::to_writer(&mut writer, report).map_err(std::io::Error::from)?;
+		writer.flush()?;
+		drop(writer);
 		std::fs::rename(&temp_path, path)
 	})();
 	if let Err(error) = result {
@@ -1581,7 +1570,7 @@ mod tests {
 	}
 
 	#[test]
-	#[cfg(any(windows, target_os = "macos"))]
+	#[cfg(windows)]
 	fn reserved_top_level_output_names_ignore_case() {
 		let out = Path::new("out");
 		let mut bad_names = 0;
@@ -1591,18 +1580,6 @@ mod tests {
 			assert_eq!(entry_path(out, raw, &mut bad_names, &mut seen), bad_names_path(out, index as u64));
 			assert_eq!(bad_names, index as u64 + 1);
 		}
-	}
-
-	#[test]
-	fn macos_path_key_folds_unicode_aliases() {
-		assert_eq!(macos_path_key("café.txt"), macos_path_key("cafe\u{301}.txt"));
-		assert_eq!(macos_path_key("CAFÉ.TXT"), macos_path_key("café.txt"));
-		assert_eq!(macos_path_key("badnameſ"), macos_path_key("badnames"));
-		assert_eq!(macos_path_key("ς.txt"), macos_path_key("σ.txt"));
-		assert_eq!(macos_path_key("ß.txt"), macos_path_key("ẞ.txt"));
-		assert_eq!(macos_path_key("ß.txt"), "ss.txt");
-		assert_eq!(macos_path_key("ẞ.txt"), "ss.txt");
-		assert_ne!(macos_path_key("x².txt"), macos_path_key("x2.txt"));
 	}
 
 	#[test]
